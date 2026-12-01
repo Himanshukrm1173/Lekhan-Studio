@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Automated Annotation Studio — Startup MVP</title>
+  <style>
+    :root {
+      --bg: #0b0f19;
+      --panel: #131a2a;
+      --border: #232d45;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #6366f1;
+      --accent-glow: rgba(99, 102, 241, 0.25);
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      background: radial-gradient(circle at top right, #17203a, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      padding: 18px 28px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: rgba(11, 15, 25, 0.85);
+      backdrop-filter: blur(12px);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .brand { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
+    .brand span { color: #818cf8; }
+    .pill {
+      font-size: 12px; padding: 5px 10px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--panel); color: var(--muted);
+    }
+    .pill.ok { border-color: rgba(34, 197, 94, 0.4); color: #86efac; }
+    main { max-width: 1280px; margin: 24px auto; padding: 0 24px; display: grid; grid-template-columns: 380px 1fr; gap: 24px; }
+    @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 16px;
+      padding: 20px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    }
+    h2 { margin: 0 0 14px; font-size: 15px; font-weight: 600; color: #f8fafc; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; margin-top: 12px; }
+    input[type="file"], input[type="password"], input[type="text"] {
+      width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+      background: #0d1322; color: var(--text); font-size: 13px;
+    }
+    .toggle-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; color: var(--text); }
+    button.primary {
+      width: 100%; margin-top: 18px; padding: 12px 16px; border: none; border-radius: 12px;
+      background: linear-gradient(135deg, #6366f1, #4f46e5); color: white; font-weight: 600;
+      font-size: 14px; cursor: pointer; box-shadow: 0 8px 24px var(--accent-glow);
+    }
+    button.primary:disabled { opacity: 0.5; cursor: not-allowed; }
+    .progress-wrap { margin-top: 16px; display: none; }
+    .bar-bg { height: 8px; border-radius: 99px; background: #0d1322; overflow: hidden; }
+    .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #6366f1, #22c55e); transition: width 0.3s ease; }
+    .prog-msg { font-size: 12px; color: var(--muted); margin-top: 8px; }
+    video { width: 100%; border-radius: 12px; background: #000; border: 1px solid var(--border); max-height: 480px; }
+    .gates { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 14px; }
+    @media (max-width: 720px) { .gates { grid-template-columns: repeat(2, 1fr); } }
+    .gate {
+      background: #0d1322; border: 1px solid var(--border); border-radius: 12px; padding: 12px;
+    }
+    .gate .name { font-size: 11px; color: var(--muted); }
+    .gate .score { font-size: 20px; font-weight: 700; margin-top: 4px; }
+    .score.high { color: var(--green); }
+    .score.mid { color: var(--amber); }
+    .tabs { display: flex; gap: 8px; margin-top: 18px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+    .tab {
+      padding: 6px 12px; border-radius: 8px; font-size: 13px; cursor: pointer;
+      color: var(--muted); background: transparent; border: 1px solid transparent;
+    }
+    .tab.active { color: #fff; background: rgba(99, 102, 241, 0.18); border-color: rgba(99, 102, 241, 0.45); }
+    .tab-pane { display: none; margin-top: 14px; max-height: 360px; overflow-y: auto; }
+    .tab-pane.active { display: block; }
+    .item-row {
+      padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+      background: #0d1322; margin-bottom: 8px; font-size: 13px; cursor: pointer;
+    }
+    .item-row:hover { border-color: #6366f1; }
+    .ts { color: #818cf8; font-family: ui-monospace, monospace; font-size: 12px; margin-right: 8px; }
+    .snap-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+    .snap-card { background: #0d1322; border: 1px solid var(--border); border-radius: 10px; padding: 8px; }
+    .snap-card img { width: 100%; border-radius: 6px; }
+    .snap-card p { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
+    .dl-btn {
+      display: inline-block; margin-top: 12px; padding: 9px 14px; border-radius: 10px;
+      background: #1e293b; color: #e2e8f0; text-decoration: none; font-size: 13px; border: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">Automated <span>Annotation Studio</span></div>
+    <div id="env-status" class="pill">Checking environment...</div>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>1. Inputs &amp; AI Configuration</h2>
+      <form id="job-form">
+        <label>Question Slide Image (JPEG, PNG, WEBP, BMP, TIFF, etc.)</label>
+        <input type="file" name="slide" accept="image/*,.jpg,.jpeg,.png,.webp,.bmp,.tiff,.tif,.heic" required />
+
+        <label>Teacher Narration Audio (MP3, MPEG, WAV, M4A, AAC, OGG, MOV, MP4, etc.)</label>
+        <input type="file" name="audio" accept="audio/*,video/*,.mp3,.mpeg,.mpg,.wav,.m4a,.aac,.ogg,.opus,.flac,.webm,.mov,.mp4" required />
+
+        <label class="toggle-row">
+          <input type="checkbox" name="enable_proactive_diagrams" checked />
+          Proactive Diagrams (auto-draw unspoken charts/figures)
+        </label>
+        <label class="toggle-row">
+          <input type="checkbox" name="enable_pen_cursor" checked />
+          Show moving stylus pen-tip cursor
+        </label>
+
+        <button class="primary" id="submit-btn" type="submit">Generate Verified Video</button>
+      </form>
+
+      <div class="progress-wrap" id="progress-wrap">
+        <div class="bar-bg"><div class="bar-fill" id="bar-fill"></div></div>
+        <div class="prog-msg" id="prog-msg">Starting...</div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Output Preview &amp; 4-Gate Verification Inspector</h2>
+      <video id="video-player" controls></video>
+      <div id="download-row" style="display:none;">
+        <a id="dl-mp4" class="dl-btn" download>Download Annotated MP4</a>
+      </div>
+
+      <div class="gates" id="gates" style="display:none;">
+        <div class="gate"><div class="name">Checker 1: Listening</div><div class="score" id="g1">-</div></div>
+        <div class="gate"><div class="name">Checker 2: SymPy &amp; Plan</div><div class="score" id="g2">-</div></div>
+        <div class="gate"><div class="name">Checker 3: Stylus Readback</div><div class="score" id="g3">-</div></div>
+        <div class="gate"><div class="name">Checker 4: Acoustic Sync</div><div class="score" id="g4">-</div></div>
+      </div>
+
+      <div class="tabs">
+        <button class="tab active" data-tab="timeline">Timeline &amp; Transcript</button>
+        <button class="tab" data-tab="readback">Blind Vision Readback Proof</button>
+        <button class="tab" data-tab="brain">STEM Brain &amp; Autocorrect</button>
+      </div>
+
+      <div id="pane-timeline" class="tab-pane active"><p style="color:var(--muted);font-size:13px;">Upload a slide &amp; audio to run the 4-checker pipeline.</p></div>
+      <div id="pane-readback" class="tab-pane"></div>
+      <div id="pane-brain" class="tab-pane"></div>
+    </section>
+  </main>
+
+  <script>
+    fetch('/api/health').then(r => r.json()).then(d => {
+      const el = document.getElementById('env-status');
+      el.textContent = d.has_gemini_key ? 'Gemini Key Loaded (.env)' : 'Enter Gemini API Key';
+      if (d.has_gemini_key) el.classList.add('ok');
+    });
+
+    document.querySelectorAll('.tab').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById('pane-' + btn.dataset.tab).classList.add('active');
+      });
+    });
+
+    const video = document.getElementById('video-player');
+
+    document.getElementById('job-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById('submit-btn');
+      btn.disabled = true;
+      document.getElementById('progress-wrap').style.display = 'block';
+      document.getElementById('bar-fill').style.width = '3%';
+      document.getElementById('prog-msg').textContent = 'Uploading inputs...';
+
+      const fd = new FormData(e.target);
+      if (!e.target.enable_proactive_diagrams.checked) fd.set('enable_proactive_diagrams', 'false');
+      if (!e.target.enable_pen_cursor.checked) fd.set('enable_pen_cursor', 'false');
+
+      const res = await fetch('/api/jobs', { method: 'POST', body: fd });
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById('prog-msg').textContent = data.detail || 'Error starting job';
+        btn.disabled = false;
+        return;
+      }
+
+      const poll = setInterval(async () => {
+        const jr = await fetch('/api/jobs/' + data.job_id);
+        const job = await jr.json();
+        document.getElementById('bar-fill').style.width = (job.percent || 5) + '%';
+        document.getElementById('prog-msg').textContent = `[${job.stage}] ${job.message}`;
+
+        if (job.status === 'completed') {
+          clearInterval(poll);
+          btn.disabled = false;
+          renderResults(job);
+        } else if (job.status === 'failed') {
+          clearInterval(poll);
+          btn.disabled = false;
+        }
+      }, 900);
+    });
+
+    function setGate(id, score) {
+      const el = document.getElementById(id);
+      const pct = (score * 100).toFixed(1) + '%';
+      el.textContent = pct;
+      el.className = 'score ' + (score >= 0.95 ? 'high' : 'mid');
+    }
+
+    function renderResults(job) {
+      video.src = job.video_url;
+      document.getElementById('download-row').style.display = 'block';
+      document.getElementById('dl-mp4').href = job.video_url;
+
+      const r = job.report;
+      document.getElementById('gates').style.display = 'grid';
+      setGate('g1', r.listening_check.score);
+      setGate('g2', r.plan_check.score);
+      setGate('g3', r.readback_check.score);
+      setGate('g4', r.sync_check.score);
+
+      const tl = document.getElementById('pane-timeline');
+      tl.innerHTML = job.plan.events.map(ev => `
+        <div class="item-row" onclick="document.getElementById('video-player').currentTime=${ev.start_time};document.getElementById('video-player').play()">
+          <span class="ts">${ev.start_time.toFixed(2)}s - ${ev.end_time.toFixed(2)}s</span>
+          <strong>${ev.action}</strong> ${ev.is_proactive_diagram ? '✨(Proactive Diagram)' : ''} ${ev.was_autocorrected ? '🛠️(Autocorrected)' : ''}
+          <div style="color:var(--muted);margin-top:4px;">${ev.latex || ev.text || ev.target_phrase || ev.target_element_id || ''}</div>
+        </div>
+      `).join('');
+
+      const rb = document.getElementById('pane-readback');
+      rb.innerHTML = '<div class="snap-grid">' + (job.snapshots || []).map((src, i) => {
+        const cmp = (r.readback_comparisons || [])[i] || {};
+        return `<div class="snap-card"><img src="${src}" /><p><strong>${cmp.snapshot_label || ''}</strong>: ${cmp.stylus_readback_text || ''}</p></div>`;
+      }).join('') + '</div>';
+
+      const br = document.getElementById('pane-brain');
+      const ac = (r.autocorrections || []).map(a => `<li><code>${a.spoken_quote}</code> &rarr; <strong>${a.written_latex}</strong> (${a.reason})</li>`).join('') || '<li>None needed (audio matched SymPy ground truth).</li>';
+      br.innerHTML = `
+        <div class="item-row"><strong>SymPy Verified:</strong> ${job.brain.sympy_verified} | <strong>Answer:</strong> ${job.brain.final_answer_text} (Option ${job.brain.correct_option || 'N/A'})</div>
+        <div class="item-row"><strong>Autocorrections Applied:</strong><ul>${ac}</ul></div>
+        <div class="item-row"><strong>Sign Pitfalls Guarded:</strong><ul>${(job.brain.sign_pitfalls || []).map(p => `<li>${p}</li>`).join('')}</ul></div>
+      `;
+    }
+  </script>
+</body>
+</html>

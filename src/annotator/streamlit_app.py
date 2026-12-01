@@ -1,0 +1,494 @@
+"""Streamlit web interface for the Automated Stylus Annotation System."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+from typing import Optional
+
+# Ensure Streamlit uses local workspace config and disables external metrics
+_WORKSPACE_ROOT = Path(__file__).resolve().parent.parent.parent
+os.environ.setdefault("STREAMLIT_CONFIG_DIR", str(_WORKSPACE_ROOT / ".streamlit"))
+os.environ.setdefault("STREAMLIT_BROWSER_GATHER_USAGE_STATS", "false")
+
+import streamlit as st
+
+from annotator.config import get_settings
+from annotator.pipeline import PipelineResult, run_pipeline
+from annotator.schema import VerificationReport
+
+
+def get_available_sample_run() -> Optional[dict]:
+    """Find the most complete prior run in runs/ to offer as a 1-click sample."""
+    runs_dir = Path("runs")
+    if not runs_dir.exists():
+        return None
+    for folder in sorted(runs_dir.iterdir(), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True):
+        if not folder.is_dir() or folder.name.startswith(("_", ".")):
+            continue
+        # Check for image and audio
+        img = None
+        for cand in ["upload_slide.jpeg", "upload_slide.jpg", "slide.jpeg", "slide.jpg"]:
+            if (folder / cand).exists():
+                img = folder / cand
+                break
+        aud = None
+        for cand in ["upload_audio.mp3", "master_sync.wav", "asr_16k.wav"]:
+            if (folder / cand).exists():
+                aud = folder / cand
+                break
+        if img and aud:
+            return {"dir": folder, "image": img, "audio": aud}
+    return None
+
+
+def init_session():
+    if "pipeline_result" not in st.session_state:
+        st.session_state["pipeline_result"] = None
+    if "sample_loaded" not in st.session_state:
+        st.session_state["sample_loaded"] = False
+
+
+def main():
+    # Page configuration
+    st.set_page_config(
+        page_title="AI Stylus Annotation Studio",
+        page_icon="✍️",
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
+
+    # Custom CSS for polished typography & clean spacing
+    st.markdown(
+        """
+        <style>
+        .main-title {
+            font-size: 2.2rem;
+            font-weight: 700;
+            margin-bottom: 0.2rem;
+            color: #1E293B;
+        }
+        .main-subtitle {
+            font-size: 1.05rem;
+            color: #64748B;
+            margin-bottom: 1.5rem;
+        }
+        .status-badge {
+            display: inline-block;
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-size: 0.85rem;
+            font-weight: 600;
+        }
+        .badge-pass { background-color: #DCFCE7; color: #166534; }
+        .badge-warn { background-color: #FEF3C7; color: #92400E; }
+        .badge-fail { background-color: #FEE2E2; color: #991B1B; }
+        .card-box {
+            background: rgba(30, 41, 59, 0.88);
+            color: #F8FAFC;
+            border: 1px solid #334155;
+            border-radius: 10px;
+            padding: 16px;
+            margin-bottom: 15px;
+        }
+        .card-box h4 {
+            color: #F8FAFC !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    init_session()
+    base_settings = get_settings()
+
+    # Sidebar: Configuration & Controls
+    with st.sidebar:
+        st.title("⚙️ Engine Controls")
+
+        # API Keys & Engine Status
+        gemini_ok = bool(base_settings.gemini_api_key or os.getenv("GEMINI_API_KEY"))
+        sarvam_ok = bool(base_settings.sarvam_api_key or os.getenv("SARVAM_API_KEY"))
+
+        st.subheader("🔑 API Key Status")
+        gem_badge = '<span class="status-badge badge-pass">Ready</span>' if gemini_ok else '<span class="status-badge badge-fail">Missing</span>'
+        sar_badge = '<span class="status-badge badge-pass">Ready</span>' if sarvam_ok else '<span class="status-badge badge-warn">Optional</span>'
+
+        col_k1, col_k2 = st.columns(2)
+        with col_k1:
+            st.markdown(f"**Gemini:** {gem_badge}", unsafe_allow_html=True)
+        with col_k2:
+            st.markdown(f"**Sarvam:** {sar_badge}", unsafe_allow_html=True)
+
+        if not gemini_ok:
+            custom_gemini = st.text_input("Enter Gemini API Key", type="password")
+            if custom_gemini:
+                os.environ["GEMINI_API_KEY"] = custom_gemini
+                base_settings = get_settings(gemini_api_key=custom_gemini)
+
+        st.divider()
+
+        # Models & ASR
+        st.subheader("🧠 Models & Speech")
+        gemini_model = st.selectbox(
+            "Gemini Intelligence Model",
+            options=["gemini-3.1-flash-lite", "gemini-3.8-flash"],
+            index=0,
+            help="gemini-3.1-flash-lite provides fast response & high quota resilience. gemini-3.8-flash offers deep multi-step reasoning.",
+        )
+
+        whisper_engine = st.radio(
+            "Speech Recognition",
+            options=["Sarvam Saaras:v4 (Cloud)", "Local MLX Whisper (On-Device)"],
+            index=0 if sarvam_ok else 1,
+            help="Sarvam AI handles conversational Hinglish with code-switching. Local MLX Whisper runs entirely on Apple Silicon.",
+        )
+
+        st.divider()
+
+        # Intelligence & Verification Toggles
+        st.subheader("🛡️ STEM Brain & Guardrails")
+        enable_brain = st.checkbox(
+            "SymPy Algebraic Verification",
+            value=True,
+            help="Checks equations with Python SymPy to autocorrect teacher slip-of-the-tongue sign errors (+/-).",
+        )
+        enable_diagrams = st.checkbox(
+            "Proactive Diagram Synthesis",
+            value=base_settings.enable_proactive_diagrams,
+            help="Draws Rough.js-style geometric diagrams and physics setups even if teacher doesn't explicitly dictate lines.",
+        )
+        enable_pen_cursor = st.checkbox(
+            "Animated Stylus Cursor",
+            value=base_settings.enable_pen_cursor,
+            help="Renders realistic pen tip dot hovering during writing.",
+        )
+
+        st.divider()
+
+        # Render Quality & Speed
+        st.subheader("🎬 Video Render Quality")
+        fps = st.select_slider("Target Framerate (FPS)", options=[15, 24, 30, 60], value=30)
+        max_drift = st.slider(
+            "Max Allowed Audio Sync Drift (ms)",
+            min_value=50,
+            max_value=300,
+            value=150,
+            step=25,
+            help="AI Checker 4 re-times strokes if visual ink lags behind teacher's spoken audio.",
+        )
+
+    # Header
+    st.markdown('<div class="main-title">✍️ Automated Stylus Annotation Studio</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="main-subtitle">Synchronized handwritten math, rough diagrams, and STEM Brain autocorrection from static slides + audio.</div>',
+        unsafe_allow_html=True,
+    )
+
+    # 1-Click Sample Preloader
+    sample_info = get_available_sample_run()
+    col_head1, col_head2 = st.columns([3, 1])
+    with col_head2:
+        if sample_info and st.button("📂 Load Recent Test Sample", help="Quickly populates the input with the latest test question"):
+            st.session_state["sample_loaded"] = True
+            st.rerun()
+
+    # Input Section: Slide + Audio
+    col_left, col_right = st.columns(2)
+
+    with col_left:
+        st.markdown("### 1. Question Slide Image")
+        uploaded_image = st.file_uploader(
+            "Upload Slide Image (JPEG, PNG, WebP)",
+            type=["png", "jpg", "jpeg", "webp"],
+            key="slide_uploader",
+        )
+        if not uploaded_image and st.session_state.get("sample_loaded") and sample_info:
+            st.info(f"Loaded sample image from: `{sample_info['image'].name}`")
+            st.image(str(sample_info["image"]), caption="Test Slide Preview", use_container_width=True)
+        elif uploaded_image:
+            st.image(uploaded_image, caption="Uploaded Slide Preview", use_container_width=True)
+        else:
+            st.caption("Upload a slide containing a question, diagram, or formula.")
+
+    with col_right:
+        st.markdown("### 2. Teacher Audio Narration")
+        uploaded_audio = st.file_uploader(
+            "Upload Teacher Narration (MP3, WAV, M4A, MOV)",
+            type=["mp3", "wav", "m4a", "mov", "aac"],
+            key="audio_uploader",
+        )
+        if not uploaded_audio and st.session_state.get("sample_loaded") and sample_info:
+            st.info(f"Loaded sample audio from: `{sample_info['audio'].name}`")
+            st.audio(str(sample_info["audio"]))
+        elif uploaded_audio:
+            st.audio(uploaded_audio)
+        else:
+            st.caption("Upload teacher's spoken audio explaining the solution in Hinglish, Hindi, or English.")
+
+    st.markdown("<br>", unsafe_allow_html=True)
+
+    # Generate Button
+    run_ready = (uploaded_image and uploaded_audio) or (st.session_state.get("sample_loaded") and sample_info)
+    btn_generate = st.button(
+        "🚀 Generate Synchronized Annotation Video",
+        type="primary",
+        disabled=not run_ready,
+        use_container_width=True,
+    )
+
+    if btn_generate:
+        # Prepare working input files
+        runs_dir = Path("runs")
+        rid = uuid.uuid4().hex[:10]
+        stage_dir = runs_dir / f"web_{rid}"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+
+        input_img_path = stage_dir / "input_slide.jpg"
+        input_aud_path = stage_dir / "input_audio.wav"
+
+        if uploaded_image:
+            with open(input_img_path, "wb") as f:
+                f.write(uploaded_image.getvalue())
+        elif sample_info:
+            shutil.copy2(sample_info["image"], input_img_path)
+
+        if uploaded_audio:
+            with open(input_aud_path, "wb") as f:
+                f.write(uploaded_audio.getvalue())
+        elif sample_info:
+            shutil.copy2(sample_info["audio"], input_aud_path)
+
+        # Runtime Settings
+        active_settings = get_settings(
+            gemini_flash_model=gemini_model,
+            gemini_pro_model=gemini_model,
+            enable_local_mlx_whisper=(whisper_engine == "Local MLX Whisper (On-Device)"),
+            enable_proactive_diagrams=enable_diagrams,
+            enable_pen_cursor=enable_pen_cursor,
+            output_fps=fps,
+            max_sync_drift_ms=float(max_drift),
+        )
+
+        # Progress UI
+        progress_bar = st.progress(0, text="Initializing Pipeline...")
+        status_box = st.status("🎬 Executing Annotation Pipeline...", expanded=True)
+
+        def on_progress(stage: str, pct: float, msg: str):
+            progress_bar.progress(int(pct), text=f"[{stage.upper()}] {msg}")
+            status_box.write(f"• **{stage.capitalize()}** ({int(pct)}%): {msg}")
+
+        try:
+            with status_box:
+                st.write("Starting multi-stage verification pipeline...")
+                result = run_pipeline(
+                    image_path=input_img_path,
+                    audio_path=input_aud_path,
+                    output_mp4=stage_dir / "final_annotated_video.mp4",
+                    settings=active_settings,
+                    run_id=f"web_{rid}",
+                    progress_cb=on_progress,
+                )
+                status_box.update(label="✅ Annotation Video Rendered Successfully!", state="complete", expanded=False)
+
+            st.session_state["pipeline_result"] = result
+            st.balloons()
+        except Exception as exc:
+            status_box.update(label=f"❌ Pipeline Failed: {exc}", state="error")
+            st.error(f"Error during video generation: {exc}")
+            st.exception(exc)
+
+    # Render Results Section
+    result: Optional[PipelineResult] = st.session_state.get("pipeline_result")
+    if result and result.output_mp4.exists():
+        st.divider()
+        st.subheader("🎥 Annotated Output Video & Quality Dashboard")
+
+        col_vid, col_stats = st.columns([3, 2])
+
+        with col_vid:
+            st.video(str(result.output_mp4))
+            with open(result.output_mp4, "rb") as vf:
+                st.download_button(
+                    label="⬇️ Download Annotated Video (.mp4)",
+                    data=vf,
+                    file_name=f"annotated_solution_{result.run_id}.mp4",
+                    mime="video/mp4",
+                    use_container_width=True,
+                )
+
+        with col_stats:
+            status_badge_html = '<span class="status-badge badge-pass">PASSED ALL GATES</span>' if result.report.passed_all_gates else '<span class="status-badge badge-warn">FLAGGED FOR REVIEW</span>'
+            st.markdown(
+                f"""
+                <div class="card-box">
+                    <h4 style="margin-top:0;">📊 Execution Summary</h4>
+                    <p><b>Run ID:</b> <code>{result.run_id}</code></p>
+                    <p><b>Overall Verification Score:</b> <b>{result.report.overall_score * 100:.1f}%</b></p>
+                    <p><b>Pipeline Status:</b> {status_badge_html}</p>
+                    <p><b>Autocorrections Applied:</b> {len(result.report.autocorrections)}</p>
+                    <p><b>Proactive Diagrams Drawn:</b> {result.report.proactive_diagrams_added}</p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            # Verification Gate Badges
+            rep = result.report
+            b_listen = "badge-pass" if rep.listening_check.passed else "badge-fail"
+            b_plan = "badge-pass" if rep.plan_check.passed else "badge-fail"
+            b_read = "badge-pass" if rep.readback_check.passed else "badge-fail"
+            b_sync = "badge-pass" if rep.sync_check.passed else "badge-fail"
+
+            st.markdown(
+                f"""
+                <div style="display:flex; flex-wrap:wrap; gap:8px;">
+                    <span class="status-badge {b_listen}">Gate 1: Listening ({rep.listening_check.score*100:.0f}%)</span>
+                    <span class="status-badge {b_plan}">Gate 2: Math Plan ({rep.plan_check.score*100:.0f}%)</span>
+                    <span class="status-badge {b_read}">Gate 3: Vision Readback ({rep.readback_check.score*100:.0f}%)</span>
+                    <span class="status-badge {b_sync}">Gate 4: Sync Alignment ({rep.sync_check.score*100:.0f}%)</span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        # Detailed Inspection Tabs
+        tab_math, tab_transcript, tab_plan, tab_readback, tab_layout = st.tabs(
+            [
+                "📐 STEM Brain & Math",
+                "🎙️ Spoken Transcript",
+                "⏱️ Annotation Timeline",
+                "👁️ Vision Readback Snapshots",
+                "🔍 Slide Layout & Safe Zones",
+            ]
+        )
+
+        with tab_math:
+            st.markdown("#### 🧠 Independent STEM Brain Solution")
+            st.markdown(f"**Question Identified:** {result.brain.problem_summary}")
+            st.markdown(f"**Final Answer:** `{result.brain.final_answer_text}`")
+            if result.brain.final_answer_latex:
+                st.latex(result.brain.final_answer_latex)
+
+            col_m1, col_m2 = st.columns(2)
+            with col_m1:
+                st.markdown("##### Independent Solution Steps")
+                for step in result.brain.steps:
+                    st.markdown(f"**Step {step.step_number}:** {step.description}")
+                    if step.latex:
+                        st.latex(step.latex)
+                if result.brain.sympy_verified:
+                    st.caption(f"✅ SymPy Verified Valid ({result.brain.sympy_details})")
+
+            with col_m2:
+                st.markdown("##### Autocorrections & Sign Pitfalls")
+                if result.report.autocorrections:
+                    for ac in result.report.autocorrections:
+                        st.warning(
+                            f"**Spoken:** \"{ac['spoken_quote']}\" → **Written:** `${ac['written_latex']}$`\n\n*Reason:* {ac['reason']}"
+                        )
+                else:
+                    st.info("No spoken teacher slip-of-tongue sign errors detected.")
+
+                if result.brain.sign_pitfalls:
+                    st.markdown("##### Watched Pitfalls")
+                    for p in result.brain.sign_pitfalls:
+                        st.markdown(f"- ⚠️ {p}")
+
+        with tab_transcript:
+            st.markdown("#### 🎙️ Dual-Ear Multimodal Verified Transcript")
+            st.markdown(f"**Language Mix:** `{result.transcript.language_mix}`")
+            st.markdown(f"**Clean Spoken Text:**\n> {result.transcript.full_text}")
+
+            st.markdown("##### Word-Level Timestamps")
+            words_data = [
+                {
+                    "ID": w.id,
+                    "Word": w.text,
+                    "Start (s)": f"{w.start:.3f}",
+                    "End (s)": f"{w.end:.3f}",
+                    "Duration (ms)": f"{int((w.end - w.start) * 1000)}",
+                    "Confidence": f"{w.confidence:.2f}",
+                }
+                for w in result.transcript.words
+            ]
+            st.dataframe(words_data, height=300, use_container_width=True)
+
+        with tab_plan:
+            st.markdown("#### ⏱️ Choreographed Stylus Stroke Timeline")
+            plan_data = [
+                {
+                    "Time (s)": f"{ev.start_time:.2f} - {ev.end_time:.2f}",
+                    "Action": ev.action,
+                    "Content": ev.latex or ev.text or (ev.diagram.title if ev.diagram else "") or ev.target_phrase or "",
+                    "Target / Placement": ev.target_element_id or ev.placement_hint,
+                    "Spoken Cue": ev.spoken_quote or "",
+                    "Autocorrected": "Yes ⚠️" if ev.was_autocorrected else "No",
+                }
+                for ev in result.plan.events
+            ]
+            st.dataframe(plan_data, height=350, use_container_width=True)
+
+        with tab_readback:
+            st.markdown("#### 👁️ Blind Stylus Vision Readback (AI Checker 3)")
+            st.markdown(
+                "The system captures visual snapshots of the slide at 25%, 50%, 75%, and 100% video timestamps and asks a blind vision agent to read what is written to ensure zero illegibility or spatial collision."
+            )
+
+            cols = st.columns(4)
+            pcts = [25, 50, 75, 100]
+            for col, pct in zip(cols, pcts):
+                with col:
+                    st.markdown(f"**Progress Snapshot ({pct}%)**")
+                    snap_path = result.run_dir / f"readback_att1_{pct}.png"
+                    if not snap_path.exists():
+                        for att in [3, 2, 1]:
+                            alt = result.run_dir / f"readback_att{att}_{pct}.png"
+                            if alt.exists():
+                                snap_path = alt
+                                break
+                    if snap_path.exists():
+                        st.image(str(snap_path), caption=f"T = {pct}%", use_container_width=True)
+                    else:
+                        st.caption("Snapshot not saved.")
+
+        with tab_layout:
+            st.markdown("#### 🔍 Slide OCR & Watermark Safe Zones")
+            debug_img = result.run_dir / "layout_debug.png"
+            if debug_img.exists():
+                st.image(
+                    str(debug_img),
+                    caption="Safe Zones (Green = Available Writing Area, Red/Yellow = Protected Question/Watermark)",
+                    use_container_width=True,
+                )
+            col_l1, col_l2 = st.columns(2)
+            with col_l1:
+                st.markdown(f"**Slide Resolution:** {result.layout.width} × {result.layout.height}")
+                wz = result.layout.work_zone
+                dz = result.layout.diagram_zone
+                st.markdown(f"**Work Zone:** `({wz.x1:.0f}, {wz.y1:.0f}) → ({wz.x2:.0f}, {wz.y2:.0f})`")
+                st.markdown(f"**Diagram Zone:** `({dz.x1:.0f}, {dz.y1:.0f}) → ({dz.x2:.0f}, {dz.y2:.0f})`")
+            with col_l2:
+                st.markdown(f"**Detected Elements:** {len(result.layout.elements)}")
+                for el in result.layout.elements[:12]:
+                    st.markdown(f"- `{el.id}` (**{el.role}**): {el.text[:55]}")
+
+
+def run_app():
+    """Entry point for CLI command 'annotate-streamlit'."""
+    from streamlit.web import cli as stcli
+
+    script_path = str(Path(__file__).resolve())
+    sys.argv = ["streamlit", "run", script_path] + sys.argv[1:]
+    sys.exit(stcli.main())
+
+
+if st.runtime.exists():
+    main()
+elif __name__ == "__main__":
+    run_app()
