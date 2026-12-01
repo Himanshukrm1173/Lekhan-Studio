@@ -57,7 +57,7 @@ def init_session():
 def main():
     # Page configuration
     st.set_page_config(
-        page_title="AI Stylus Annotation Studio",
+        page_title="लेखन Studio",
         page_icon="✍️",
         layout="wide",
         initial_sidebar_state="expanded",
@@ -191,7 +191,7 @@ def main():
         )
 
     # Header
-    st.markdown('<div class="main-title">✍️ Automated Stylus Annotation Studio</div>', unsafe_allow_html=True)
+    st.markdown('<div class="main-title">✍️ लेखन Studio</div>', unsafe_allow_html=True)
     st.markdown(
         '<div class="main-subtitle">Synchronized handwritten math, rough diagrams, and STEM Brain autocorrection from static slides + audio.</div>',
         unsafe_allow_html=True,
