@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -23,9 +24,8 @@ from annotator.pipeline import PipelineResult, run_pipeline
 from annotator.schema import VerificationReport
 
 
-def get_available_sample_run() -> Optional[dict]:
-    """Find the most complete prior run in runs/ to offer as a 1-click sample."""
-    runs_dir = Path("runs")
+def get_available_sample_run(runs_dir: Path = Path("runs")) -> Optional[dict]:
+    """Find the most recent complete sample in the supplied directory."""
     if not runs_dir.exists():
         return None
     for folder in sorted(runs_dir.iterdir(), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True):
@@ -47,6 +47,16 @@ def get_available_sample_run() -> Optional[dict]:
     return None
 
 
+def share_sample(run_dir: Path, shared_dir: Path) -> None:
+    """Publish only the slide and audio the visitor explicitly shared."""
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".pending-", dir=shared_dir) as scratch:
+        staged = Path(scratch)
+        shutil.copyfile(run_dir / "slide.jpg", staged / "slide.jpg")
+        shutil.copyfile(run_dir / "master_sync.wav", staged / "master_sync.wav")
+        staged.rename(shared_dir / uuid.uuid4().hex)
+
+
 def init_session():
     if "pipeline_result" not in st.session_state:
         st.session_state["pipeline_result"] = None
@@ -54,7 +64,7 @@ def init_session():
         st.session_state["sample_loaded"] = False
 
 
-def main():
+def main(*, hosted: bool = False):
     # Page configuration
     st.set_page_config(
         page_title="Lekhan Studio",
@@ -106,6 +116,8 @@ def main():
 
     init_session()
     base_settings = get_settings()
+    shared_samples_dir = _WORKSPACE_ROOT / "runs" / "_shared_samples"
+    custom_gemini = None
 
     # Sidebar: Configuration & Controls
     with st.sidebar:
@@ -125,11 +137,10 @@ def main():
         with col_k2:
             st.markdown(f"**Sarvam:** {sar_badge}", unsafe_allow_html=True)
 
-        if not gemini_ok:
+        if hosted and not (gemini_ok and sarvam_ok):
+            st.info("Video generation is unavailable until the app owner configures Gemini and Sarvam.")
+        elif not hosted and not gemini_ok:
             custom_gemini = st.text_input("Enter Gemini API Key", type="password")
-            if custom_gemini:
-                os.environ["GEMINI_API_KEY"] = custom_gemini
-                base_settings = get_settings(gemini_api_key=custom_gemini)
 
         st.divider()
 
@@ -144,8 +155,9 @@ def main():
 
         whisper_engine = st.radio(
             "Speech Recognition",
-            options=["Sarvam Saaras:v4 (Cloud)", "Local MLX Whisper (On-Device)"],
-            index=0 if sarvam_ok else 1,
+            options=(["Sarvam Saaras:v4 (Cloud)"] if hosted else
+                     ["Sarvam Saaras:v4 (Cloud)", "Local MLX Whisper (On-Device)"]),
+            index=0 if hosted or sarvam_ok else 1,
             help="Sarvam AI handles conversational Hinglish with code-switching. Local MLX Whisper runs entirely on Apple Silicon.",
         )
 
@@ -198,7 +210,7 @@ def main():
     )
 
     # 1-Click Sample Preloader
-    sample_info = get_available_sample_run()
+    sample_info = get_available_sample_run(shared_samples_dir) if hosted else get_available_sample_run()
     col_head1, col_head2 = st.columns([3, 1])
     with col_head2:
         if sample_info and st.button("📂 Load Recent Test Sample", help="Quickly populates the input with the latest test question"):
@@ -240,8 +252,21 @@ def main():
 
     st.markdown("<br>", unsafe_allow_html=True)
 
+    publish_as_sample = False
+    if hosted and uploaded_image and uploaded_audio:
+        publish_as_sample = st.checkbox(
+            "Share this upload as a sample",
+            value=False,
+            key="share_sample_" + hashlib.sha256(uploaded_image.getbuffer()).hexdigest()
+                + hashlib.sha256(uploaded_audio.getbuffer()).hexdigest(),
+            help="If checked, this slide and audio may be shown to anyone who opens the app. "
+                 "Only share files you have permission to publish.",
+        )
+
     # Generate Button
     run_ready = (uploaded_image and uploaded_audio) or (st.session_state.get("sample_loaded") and sample_info)
+    if hosted:
+        run_ready = run_ready and gemini_ok and sarvam_ok
     btn_generate = st.button(
         "🚀 Generate Synchronized Annotation Video",
         type="primary",
@@ -251,7 +276,12 @@ def main():
 
     if btn_generate:
         # Prepare working input files
-        runs_dir = Path("runs")
+        if hosted:
+            if "hosted_workspace" not in st.session_state:
+                st.session_state["hosted_workspace"] = tempfile.TemporaryDirectory(prefix="lekhan-session-")
+            runs_dir = Path(st.session_state["hosted_workspace"].name)
+        else:
+            runs_dir = Path("runs")
         rid = uuid.uuid4().hex[:10]
         stage_dir = runs_dir / f"web_{rid}"
         stage_dir.mkdir(parents=True, exist_ok=True)
@@ -273,6 +303,8 @@ def main():
 
         # Runtime Settings
         active_settings = get_settings(
+            gemini_api_key=custom_gemini,
+            runs_dir=runs_dir if hosted else None,
             gemini_flash_model=gemini_model,
             gemini_pro_model=gemini_model,
             enable_local_mlx_whisper=(whisper_engine == "Local MLX Whisper (On-Device)"),
@@ -305,11 +337,21 @@ def main():
                 status_box.update(label="✅ Annotation Video Rendered Successfully!", state="complete", expanded=False)
 
             st.session_state["pipeline_result"] = result
+            if publish_as_sample:
+                try:
+                    share_sample(result.run_dir, shared_samples_dir)
+                    st.success("Your slide and audio are now available as a shared recent sample.")
+                except OSError:
+                    st.warning("The video is ready, but the shared sample could not be saved.")
             st.balloons()
         except Exception as exc:
-            status_box.update(label=f"❌ Pipeline Failed: {exc}", state="error")
-            st.error(f"Error during video generation: {exc}")
-            st.exception(exc)
+            if hosted:
+                status_box.update(label="Video generation failed", state="error")
+                st.error("The video could not be generated. Check the inputs or ask the app owner to review the setup.")
+            else:
+                status_box.update(label=f"❌ Pipeline Failed: {exc}", state="error")
+                st.error(f"Error during video generation: {exc}")
+                st.exception(exc)
 
     # Render Results Section
     result: Optional[PipelineResult] = st.session_state.get("pipeline_result")
@@ -496,7 +538,8 @@ def run_app():
     sys.exit(stcli.main())
 
 
-if st.runtime.exists():
-    main()
-elif __name__ == "__main__":
-    run_app()
+if __name__ == "__main__":
+    if st.runtime.exists():
+        main()
+    else:
+        run_app()
