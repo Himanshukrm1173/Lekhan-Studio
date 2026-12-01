@@ -16,7 +16,7 @@ from annotator.config import OutputHeight, get_settings
 from annotator.pipeline import run_pipeline
 
 
-app = FastAPI(title="लेखन Studio", version="0.1.0")
+app = FastAPI(title="Lekhan Studio", version="0.1.0")
 STATIC_DIR = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
