@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-from annotator.config import get_settings
+from annotator.config import OutputHeight, get_settings
 from annotator.pipeline import run_pipeline
 
 
@@ -20,6 +20,7 @@ def main() -> None:
     parser.add_argument("--gemini-key", default=None, help="Override GEMINI_API_KEY")
     parser.add_argument("--sarvam-key", default=None, help="Override SARVAM_API_KEY (optional)")
     parser.add_argument("--fps", type=int, default=None, help="Video frame rate (default: 30)")
+    parser.add_argument("--resolution", type=int, choices=list(OutputHeight), help="Video resolution in pixels high (default: 720)")
     parser.add_argument("--run-id", default=None, help="Optional run ID for checkpoint folder under runs/")
     parser.add_argument("--no-local-asr", action="store_true", help="Disable local mlx-whisper acoustic ASR")
     parser.add_argument("--no-proactive-diagrams", action="store_true", help="Disable unspoken proactive diagram drawing")
@@ -30,6 +31,7 @@ def main() -> None:
         gemini_api_key=args.gemini_key,
         sarvam_api_key=args.sarvam_key,
         output_fps=args.fps,
+        output_height=args.resolution,
         enable_local_mlx_whisper=False if args.no_local_asr else None,
         enable_proactive_diagrams=False if args.no_proactive_diagrams else None,
         enable_pen_cursor=False if args.no_pen_cursor else None,

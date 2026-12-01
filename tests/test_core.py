@@ -8,6 +8,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from annotator.asr import _subdivide_chunk_by_energy, detect_pauses, normalize_audio
@@ -49,21 +50,23 @@ SCRATCH_DIR = Path(
 )
 
 
-def test_matplotlib_diagram_gate_and_timed_overlay(tmp_path: Path) -> None:
+@pytest.mark.parametrize("output_height", [720, 1080])
+def test_matplotlib_diagram_gate_and_timed_overlay(tmp_path: Path, output_height: int) -> None:
     layout = SlideLayout(
-        width=640, height=360,
+        width=640, height=400,
         work_zone=BBox(x1=20, y1=40, x2=310, y2=340),
         diagram_zone=BBox(x1=330, y1=40, x2=620, y2=340),
     )
     slide = tmp_path / "slide.png"
-    assert cv2.imwrite(str(slide), np.full((360, 640, 3), 255, dtype=np.uint8))
+    assert cv2.imwrite(str(slide), np.full((400, 640, 3), 255, dtype=np.uint8))
     spec = DiagramSpec(primitives=[DiagramPrimitive(kind="circle", x=0.5, y=0.5)])
     event = AnnotationEvent(id="diagram", action="draw_diagram", start_time=2, end_time=3,
                             diagram=spec, is_proactive_diagram=True)
     note = AnnotationEvent(id="note", action="write_text", start_time=0, end_time=2, text="Find the area")
     segment = TranscriptSegment(id=0, text="Find the area", start=2, end=3)
     transcript = VerifiedTranscript(full_text=segment.text, duration_sec=4, segments=[segment])
-    settings = get_settings(enable_proactive_diagrams=True, output_fps=15, use_videotoolbox=False)
+    settings = get_settings(enable_proactive_diagrams=True, output_fps=15,
+                            output_height=output_height, use_videotoolbox=False)
     brain = BrainSolution(problem_summary="Find the area", final_answer_text="Area", final_answer_latex="A")
 
     assert _keep_needed_diagrams([note, event], transcript, brain, settings) == [note]
@@ -88,12 +91,18 @@ def test_matplotlib_diagram_gate_and_timed_overlay(tmp_path: Path) -> None:
                     "-t", "4", str(audio)], check=True)
     video = render_video_mp4(slide, audio, scene, 4, tmp_path / "timed.mp4", settings)
     capture = cv2.VideoCapture(str(video))
+    output_width = output_height * 16 // 9
+    scale = output_height / layout.height
+    slide_left = round((output_width - layout.width * scale) / 2)
+    diagram_slice = slice(slide_left + round(330 * scale), slide_left + round(620 * scale))
     try:
         for frame_index, expected in [(15, False), (33, True)]:
             capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
             ok, frame = capture.read()
             assert ok
-            assert bool(np.any(frame[:, 330:] < 200)) == expected
+            assert frame.shape == (output_height, output_width, 3)
+            assert np.all(frame[:, :slide_left - 4] < 10)
+            assert bool(np.any(frame[:, diagram_slice] < 200)) == expected
     finally:
         capture.release()
 
@@ -256,8 +265,13 @@ def test_web_api_health_and_validation() -> None:
     client = TestClient(app)
     r = client.get("/")
     assert r.status_code == 200
+    assert 'name="output_height"' in r.text
     h = client.get("/api/health")
     assert h.status_code == 200 and h.json()["ok"] is True
+    assert h.json()["output_height"] in (720, 1080)
+    response = client.post("/api/jobs", data={"output_height": "480"},
+                           files={"slide": ("slide.png", b""), "audio": ("audio.wav", b"")})
+    assert response.status_code == 422
 
 
 def test_energy_word_subdivision_and_inline_baseline_and_gates(tmp_path: Path) -> None:

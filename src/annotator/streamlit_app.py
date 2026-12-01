@@ -173,6 +173,13 @@ def main():
 
         # Render Quality & Speed
         st.subheader("🎬 Video Render Quality")
+        output_height = st.selectbox(
+            "Output Resolution",
+            options=[720, 1080],
+            index=0 if base_settings.output_height == 720 else 1,
+            format_func=lambda height: f"{height}p",
+            help="720p renders fewer pixels per frame. Choose 1080p for more detail.",
+        )
         fps = st.select_slider("Target Framerate (FPS)", options=[15, 24, 30, 60], value=30)
         max_drift = st.slider(
             "Max Allowed Audio Sync Drift (ms)",
@@ -272,6 +279,7 @@ def main():
             enable_proactive_diagrams=enable_diagrams,
             enable_pen_cursor=enable_pen_cursor,
             output_fps=fps,
+            output_height=output_height,
             max_sync_drift_ms=float(max_drift),
         )
 

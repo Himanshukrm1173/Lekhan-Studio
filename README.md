@@ -19,8 +19,10 @@ Automated educational whiteboard annotation pipeline that converts any **static 
 
 2. Run via CLI:
    ```bash
-   .venv/bin/annotate --image slide.jpg --audio narration.mpeg --output out.mp4
+   .venv/bin/annotate --image slide.jpg --audio narration.mpeg --output out.mp4 --resolution 720
    ```
+
+   Choose 720p for faster rendering or 1080p for more detail. The default is 720p. Both Studio interfaces offer the same resolution choices.
 
 3. Or launch the Streamlit Studio (Pure Python Interface):
    ```bash

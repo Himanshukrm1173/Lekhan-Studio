@@ -1,8 +1,14 @@
 """Configuration settings for the Automated Annotation System."""
 
+from enum import IntEnum
 from pathlib import Path
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class OutputHeight(IntEnum):
+    HD = 720
+    FULL_HD = 1080
 
 
 class Settings(BaseSettings):
@@ -34,6 +40,7 @@ class Settings(BaseSettings):
 
     # Rendering settings
     output_fps: int = Field(default=30, ge=15, le=60)
+    output_height: OutputHeight = OutputHeight.HD
     use_videotoolbox: bool = Field(default=True)
     runs_dir: Path = Field(default=Path("runs"))
 

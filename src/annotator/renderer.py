@@ -198,6 +198,8 @@ def _spawn_ffmpeg(
     )
     cmd = [
         "ffmpeg",
+        "-loglevel",
+        "error",
         "-y",
         "-f",
         "rawvideo",
@@ -240,7 +242,14 @@ def render_video_mp4(
     progress_cb: Optional[Callable[[float], None]] = None,
 ) -> Path:
     """Stream incremental Skia frames into FFmpeg and mux with zero-offset master WAV."""
-    rgba, w, h, is_dark = _load_slide_rgba(image_path)
+    rgba, slide_w, slide_h, is_dark = _load_slide_rgba(image_path)
+    h = int(settings.output_height)
+    w = h * 16 // 9
+    scale = min(w / slide_w, h / slide_h)
+    offset_x = (w - slide_w * scale) / 2
+    offset_y = (h - slide_h * scale) / 2
+    slide_rect = skia.Rect.MakeWH(slide_w, slide_h)
+    sampling = skia.SamplingOptions(skia.FilterMode.kLinear)
     bg_img = skia.Image.fromarray(rgba, colorType=skia.kRGBA_8888_ColorType)
     fps = settings.output_fps
     total_frames = max(1, int(math.ceil(duration_sec * fps)))
@@ -260,7 +269,11 @@ def render_video_mp4(
     for vt in attempts:
         completed_surface = skia.Surface(w, h)
         completed_canvas = completed_surface.getCanvas()
-        completed_canvas.drawImage(bg_img, 0, 0)
+        completed_canvas.clear(skia.ColorBLACK)
+        completed_canvas.translate(offset_x, offset_y)
+        completed_canvas.scale(scale, scale)
+        completed_canvas.clipRect(slide_rect)
+        completed_canvas.drawImageRect(bg_img, slide_rect, sampling)
         cached_snap = completed_surface.makeImageSnapshot()
 
         frame_surface = skia.Surface(w, h)
@@ -296,9 +309,9 @@ def render_video_mp4(
                         newly_committed = True
 
                 if need_rebuild:
-                    completed_canvas.drawImage(bg_img, 0, 0)
+                    completed_canvas.drawImageRect(bg_img, slide_rect, sampling)
                     for diagram, overlay in visible_diagrams:
-                        completed_canvas.drawImage(overlay, diagram.bounds.x1, diagram.bounds.y1)
+                        completed_canvas.drawImage(overlay, diagram.bounds.x1, diagram.bounds.y1, sampling)
                     for i, st in enumerate(ordered):
                         if committed_flags[i] and not erased_flags[i]:
                             _draw_stroke(completed_canvas, st, st.points, is_dark)
@@ -307,6 +320,10 @@ def render_video_mp4(
                     cached_snap = completed_surface.makeImageSnapshot()
 
                 frame_canvas.drawImage(cached_snap, 0, 0)
+                frame_canvas.save()
+                frame_canvas.translate(offset_x, offset_y)
+                frame_canvas.scale(scale, scale)
+                frame_canvas.clipRect(slide_rect)
 
                 pen_tip: Optional[tuple[float, float]] = None
                 pen_color = "#C92A2A"
@@ -325,6 +342,7 @@ def render_video_mp4(
 
                 if settings.enable_pen_cursor and pen_tip is not None:
                     _draw_pen_cursor(frame_canvas, pen_tip, pen_color)
+                frame_canvas.restore()
 
                 arr = frame_surface.toarray(colorType=skia.kRGBA_8888_ColorType)
                 proc.stdin.write(arr.tobytes())

@@ -12,7 +12,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
-from annotator.config import get_settings
+from annotator.config import OutputHeight, get_settings
 from annotator.pipeline import run_pipeline
 
 
@@ -37,6 +37,7 @@ def health() -> dict:
         "has_sarvam_key": bool(s.sarvam_api_key),
         "pro_model": s.gemini_pro_model,
         "flash_model": s.gemini_flash_model,
+        "output_height": s.output_height,
     }
 
 
@@ -46,11 +47,13 @@ async def create_job(
     audio: UploadFile = File(...),
     enable_proactive_diagrams: bool = Form(True),
     enable_pen_cursor: bool = Form(True),
+    output_height: OutputHeight | None = Form(None),
 ) -> dict:
     job_id = uuid.uuid4().hex[:10]
     settings = get_settings(
         enable_proactive_diagrams=enable_proactive_diagrams,
         enable_pen_cursor=enable_pen_cursor,
+        output_height=output_height,
     )
     if not settings.gemini_api_key:
         raise HTTPException(status_code=400, detail="GEMINI_API_KEY is not set in server .env file.")
