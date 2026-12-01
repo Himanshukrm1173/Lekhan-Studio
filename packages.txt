@@ -1,1 +1,5 @@
 ffmpeg
+libegl1
+libgl1
+libfontconfig1
+fonts-dejavu-core
