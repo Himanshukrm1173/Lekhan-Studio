@@ -10,18 +10,12 @@ import sympy as sp
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
-from sympy.parsing.sympy_parser import (
-    implicit_multiplication_application,
-    parse_expr,
-    standard_transformations,
-)
-
+from annotator.safe_math import parse_math
 from annotator.config import Settings
-from annotator.llm import generate_with_fallback, make_genai_client
+from annotator.llm import IncompleteModelResponse, generate_with_fallback, make_genai_client
 from annotator.schema import BrainSolution, BrainStep, DiagramSpec, SlideLayout
 
 
-_TRANSFORMS = standard_transformations + (implicit_multiplication_application,)
 
 
 class _WebLookupOut(BaseModel):
@@ -29,52 +23,7 @@ class _WebLookupOut(BaseModel):
     sources: list[str] = Field(default_factory=list)
 
 
-def _safe_sympy_parse(expr_str: str) -> Optional[sp.Basic]:
-    """Safely parse a SymPy expression or Eq(...) without arbitrary code execution."""
-    cleaned = expr_str.strip()
-    if not cleaned:
-        return None
-    # Normalize unicode math signs & caret powers
-    cleaned = (
-        cleaned.replace("−", "-")
-        .replace("×", "*")
-        .replace("·", "*")
-        .replace("÷", "/")
-        .replace("^", "**")
-    )
-    safe_locals = {
-        "sqrt": sp.sqrt,
-        "sin": sp.sin,
-        "cos": sp.cos,
-        "tan": sp.tan,
-        "asin": sp.asin,
-        "acos": sp.acos,
-        "atan": sp.atan,
-        "log": sp.log,
-        "ln": sp.ln,
-        "exp": sp.exp,
-        "pi": sp.pi,
-        "E": sp.E,
-        "e": sp.E,
-        "Abs": sp.Abs,
-        "abs": sp.Abs,
-        "diff": sp.diff,
-        "integrate": sp.integrate,
-        "solve": sp.solve,
-        "simplify": sp.simplify,
-        "Eq": sp.Eq,
-        "Rational": sp.Rational,
-    }
-    try:
-        if "=" in cleaned and "Eq(" not in cleaned and "==" not in cleaned:
-            parts = cleaned.split("=")
-            if len(parts) == 2:
-                lhs = parse_expr(parts[0], local_dict=safe_locals, transformations=_TRANSFORMS)
-                rhs = parse_expr(parts[1], local_dict=safe_locals, transformations=_TRANSFORMS)
-                return sp.Eq(lhs, rhs)
-        return parse_expr(cleaned, local_dict=safe_locals, transformations=_TRANSFORMS)
-    except Exception:
-        return None
+_safe_sympy_parse = parse_math
 
 
 def verify_equation_pair(lhs_str: str, rhs_str: str) -> tuple[bool, str]:
@@ -128,7 +77,12 @@ def verify_solution_with_sympy(solution: BrainSolution) -> tuple[bool, str]:
             continue
         obj = _safe_sympy_parse(expr_str)
         if obj is None:
+            all_ok = False
             checks.append(f"Step {step.step_number}: skipped unparseable '{expr_str}'")
+            continue
+        if obj is sp.false or obj is False:
+            all_ok = False
+            checks.append(f"Step {step.step_number}: Mismatch: supplied equality evaluates to false.")
             continue
         parsed_any = True
         if isinstance(obj, sp.Equality):
@@ -137,8 +91,11 @@ def verify_solution_with_sympy(solution: BrainSolution) -> tuple[bool, str]:
                 ok = res == 0 or (res.is_number and abs(complex(res.evalf())) < 1e-7)
                 if not ok:
                     # Also handle differential or algebraic solving steps if Eq compares values
-                    checks.append(f"Step {step.step_number}: Eq difference = {res}")
-                    all_ok = False
+                    if res.free_symbols:
+                        checks.append(f"Step {step.step_number}: symbolic equation not checked as an identity.")
+                    else:
+                        checks.append(f"Step {step.step_number}: Mismatch: numeric difference = {res}")
+                        all_ok = False
                 else:
                     checks.append(f"Step {step.step_number}: OK ({obj})")
             except Exception as exc:
@@ -148,6 +105,8 @@ def verify_solution_with_sympy(solution: BrainSolution) -> tuple[bool, str]:
 
     # Check final answer expression if parseable
     final_cand = latex_to_sympy_candidate(solution.final_answer_latex)
+    if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+", final_cand):
+        final_cand = final_cand.replace(",", "")
     if "=" in final_cand:
         rhs_part = final_cand.split("=")[-1]
         final_obj = _safe_sympy_parse(rhs_part)
@@ -165,14 +124,90 @@ def _image_part(image_path: Path) -> types.Part:
     return types.Part.from_bytes(data=image_path.read_bytes(), mime_type=mime)
 
 
+
+def _solve_ocr_point_distance(layout: SlideLayout) -> BrainSolution | None:
+    """Solve an unambiguous two-point distance prompt without a model call."""
+    question = " ".join(el.text for el in layout.elements if el.role == "question_text")
+    question = re.sub(r"\s+", "", question).lower().replace("−", "-")
+    number = r"[+-]?\d{1,6}(?:\.\d{1,6})?"
+    point = rf"[a-z]?\(({number}),({number})\)"
+    match = re.fullmatch(
+        rf"(?:find|calculate|determine)(?:the)?distancebetween(?:the)?points?"
+        rf"{point}(?:and|,){point}[.?!]?", question
+    )
+    if not match:
+        return None
+    x1, y1, x2, y2 = map(sp.Rational, match.groups())
+    dx, dy = x2 - x1, y2 - y1
+    squares = dx**2 + dy**2
+    distance = sp.sqrt(squares)
+    options = []
+    for el in layout.elements:
+        if el.role in {"option_A", "option_B", "option_C", "option_D"}:
+            letter = el.role[-1]
+            text = re.sub(r"\s+", "", el.text.lower())
+            opt = re.fullmatch(rf"(?:\({letter.lower()}\)|{letter.lower()}[.):])?({number})(?:units?)?", text)
+            if opt and sp.Rational(opt[1]) == distance:
+                options.append(letter)
+    if len(options) > 1:
+        return None
+    step_one = rf"\Delta x = {sp.latex(x2)}-({sp.latex(x1)}) = {sp.latex(dx)}"
+    step_two = rf"\Delta y = {sp.latex(y2)}-({sp.latex(y1)}) = {sp.latex(dy)}"
+    step_three = rf"d = \sqrt{{({sp.latex(dx)})^2+({sp.latex(dy)})^2}} = {sp.latex(distance)}"
+    return BrainSolution(
+        problem_summary="Find the Euclidean distance between two points.",
+        subject="math",
+        final_answer_text=f"{distance} units",
+        final_answer_latex=rf"d = {sp.latex(distance)}",
+        correct_option=options[0] if options else None,
+        key_formulas=[r"d = \sqrt{(x_2-x_1)^2 + (y_2-y_1)^2}"],
+        steps=[
+            BrainStep(step_number=1, description="Subtract the x coordinates.", latex=step_one),
+            BrainStep(step_number=2, description="Subtract the y coordinates.", latex=step_two),
+            BrainStep(step_number=3, description="Add the squares and take the square root.", latex=step_three),
+        ],
+        sympy_verified=True,
+        sympy_details="Distance computed by exact rational arithmetic and symbolic square root.",
+    )
+
+
+def _require_worked_solution(text: str) -> None:
+    try:
+        answer = BrainSolution.model_validate_json(text)
+    except ValueError:
+        raise IncompleteModelResponse("The solver did not return a readable solution.") from None
+    if not answer.final_answer_text.strip():
+        raise IncompleteModelResponse("The solver omitted the final answer.")
+    if answer.subject == "math":
+        if any(re.search(r"\b(?:wait|actually let's|re-verify|or similar forms|\.\.\.)\b",
+                         step.latex, re.IGNORECASE) for step in answer.steps):
+            raise IncompleteModelResponse("The solver returned draft or contradictory working, not a finished derivation.")
+
+        def normalize(value: str) -> str:
+            return re.sub(r"\s+", "", value).rstrip(".").lower()
+        finals = {normalize(answer.final_answer_text), normalize(answer.final_answer_latex)}
+        if not any(
+            step.description.strip()
+            and normalize(step.latex)
+            and normalize(step.latex) not in finals
+            for step in answer.steps
+        ):
+            raise IncompleteModelResponse("The solver returned no worked math steps.")
+
+
 def solve_slide_independently(
     image_path: Path,
     layout: SlideLayout,
     settings: Settings,
 ) -> BrainSolution:
     """Stage 2.5: Solve the slide question independently from audio, verify via SymPy, and synthesize proactive diagram."""
-    if not settings.gemini_api_key:
-        raise ValueError("GEMINI_API_KEY is required for Stage 2.5 STEM Domain Brain.")
+    if not settings.has_generation_provider:
+        raise ValueError("Add GEMINI_API_KEY or NVIDIA_API_KEY to the local .env.")
+
+    if not settings.gemini_api_key.strip():
+        local_solution = _solve_ocr_point_distance(layout)
+        if local_solution is not None:
+            return local_solution
 
     client = make_genai_client(settings.gemini_api_key)
     img_part = _image_part(image_path)
@@ -186,7 +221,7 @@ SLIDE OCR ELEMENTS:
 
 REQUIREMENTS:
 1. Identify the exact subject, key formulas, and **sign_pitfalls** (explicitly list common + / - or arithmetic traps, e.g., "(x2 - x1)^2 uses MINUS, never plus", or "d/dt(-t^3) = -3t^2 keeps the minus sign").
-2. Solve step-by-step in `steps`. For every algebraic/numeric step, provide a clean Python/SymPy-parseable equality in `sympy_check_expr` where LHS == RHS (for example: `Eq(sqrt((4-1)**2 + (6-2)**2), 5)` or `Eq(diff(6*t**2 - t**3, t), 12*t - 3*t**2)` or `Eq(3**2 + 4**2, 25)`). Leave `sympy_check_expr` empty only for non-symbolic descriptive steps.
+2. Solve step-by-step in `steps`. For every algebraic/numeric step, provide a clean math equality using only arithmetic, integer powers, common unary functions and Eq in `sympy_check_expr` where LHS == RHS (for example: `Eq(sqrt((4-1)**2 + (6-2)**2), 5)` or `Eq(diff(6*t**2 - t**3, t), 12*t - 3*t**2)` or `Eq(3**2 + 4**2, 25)`). Leave `sympy_check_expr` empty only for non-symbolic descriptive steps.
 3. Determine `correct_option` (A/B/C/D if MCQ) and exact `final_answer_text` / `final_answer_latex`.
 4. Set `needs_external_lookup = true` ONLY if the question depends on an obscure real-world physical constant, chemical property, or factual definition that benefits from web verification.
 5. **Proactive Pedagogical Diagram (`proactive_diagram`)**:
@@ -198,18 +233,19 @@ REQUIREMENTS:
 
     resp = generate_with_fallback(
         client,
-        settings.gemini_pro_model,
+        settings.gemini_flash_model,
         contents=[img_part, prompt],
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
             response_schema=BrainSolution,
             temperature=0.0,
         ),
+        response_validator=_require_worked_solution,
     )
     solution = BrainSolution.model_validate_json(resp.text)
 
     # Conditional Google Search Grounding step (Audit #4 fix: isolated from main structured call)
-    if settings.enable_web_grounding and solution.needs_external_lookup:
+    if client is not None and settings.enable_web_grounding and solution.needs_external_lookup:
         try:
             search_resp = client.models.generate_content(
                 model=settings.gemini_flash_model,
@@ -258,9 +294,12 @@ Re-solve carefully and return corrected JSON matching BrainSolution."""
                 response_schema=BrainSolution,
                 temperature=0.0,
             ),
+            response_validator=_require_worked_solution,
         )
         solution = BrainSolution.model_validate_json(fix_resp.text)
         sympy_ok, sympy_msg = verify_solution_with_sympy(solution)
+        if not sympy_ok and "Mismatch:" in sympy_msg:
+            raise IncompleteModelResponse("The solver still returned incorrect arithmetic after one repair.")
 
     return solution.model_copy(
         update={

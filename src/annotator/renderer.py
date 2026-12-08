@@ -137,14 +137,8 @@ def _load_slide_rgba(image_path: Path) -> tuple[np.ndarray, int, int, bool]:
     return np.ascontiguousarray(rgba, dtype=np.uint8), ew, eh, is_dark
 
 
-def render_snapshot(
-    image_path: Path,
-    scene: ResolvedScene,
-    t_sec: float,
-    out_path: Path,
-    crop_bbox: Optional[BBox] = None,
-) -> Path:
-    """Render static slide + all stylus ink drawn up to timestamp `t_sec` into a PNG."""
+def snapshot_pixels(image_path: Path, scene: ResolvedScene, t_sec: float) -> np.ndarray:
+    """Return a cue-free BGR reference frame in slide coordinates."""
     rgba, w, h, is_dark = _load_slide_rgba(image_path)
     bg_img = skia.Image.fromarray(rgba, colorType=skia.kRGBA_8888_ColorType)
     surface = skia.Surface(w, h)
@@ -169,7 +163,16 @@ def render_snapshot(
             _draw_stroke(canvas, st, pts, is_dark)
 
     out_arr = surface.toarray(colorType=skia.kRGBA_8888_ColorType)
-    bgr_out = cv2.cvtColor(out_arr, cv2.COLOR_RGBA2BGR)
+    return cv2.cvtColor(out_arr, cv2.COLOR_RGBA2BGR)
+
+
+def render_snapshot(
+    image_path: Path, scene: ResolvedScene, t_sec: float, out_path: Path,
+    crop_bbox: Optional[BBox] = None,
+) -> Path:
+    """Write the reference frame, optionally cropped for visual readback."""
+    bgr_out = snapshot_pixels(image_path, scene, t_sec)
+    h, w = bgr_out.shape[:2]
     if crop_bbox is not None:
         x1 = max(0, int(crop_bbox.x1))
         y1 = max(0, int(crop_bbox.y1))

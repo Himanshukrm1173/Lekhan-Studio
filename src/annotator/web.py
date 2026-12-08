@@ -16,7 +16,7 @@ from annotator.config import OutputHeight, get_settings
 from annotator.pipeline import run_pipeline
 
 
-app = FastAPI(title="Lekhan Studio", version="0.1.0")
+app = FastAPI(title="Automated Annotation Studio", version="0.1.0")
 STATIC_DIR = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -55,8 +55,8 @@ async def create_job(
         enable_pen_cursor=enable_pen_cursor,
         output_height=output_height,
     )
-    if not settings.gemini_api_key:
-        raise HTTPException(status_code=400, detail="GEMINI_API_KEY is not set in server .env file.")
+    if not settings.has_generation_provider:
+        raise HTTPException(status_code=400, detail="Add GEMINI_API_KEY or NVIDIA_API_KEY to the server .env.")
 
     run_dir = settings.runs_dir / job_id
     run_dir.mkdir(parents=True, exist_ok=True)

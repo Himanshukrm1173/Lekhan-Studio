@@ -2,7 +2,7 @@
 
 from enum import IntEnum
 from pathlib import Path
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,9 +22,15 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(default="", description="Google Gemini API key")
     sarvam_api_key: str = Field(default="", description="Optional Sarvam AI API key for Saaras v4")
 
+    nvidia_api_key: SecretStr = Field(default=SecretStr(""), description="Optional NVIDIA fallback API key")
+
+    @property
+    def has_generation_provider(self) -> bool:
+        return bool(self.gemini_api_key.strip() or self.nvidia_api_key.get_secret_value().strip())
+
     # Model IDs
     gemini_pro_model: str = Field(default="gemini-3.8-flash")
-    gemini_flash_model: str = Field(default="gemini-3.1-flash-lite")
+    gemini_flash_model: str = Field(default="gemini-3.5-flash-lite")
     whisper_mlx_model: str = Field(default="mlx-community/whisper-large-v3-turbo")
 
     # Pipeline toggles

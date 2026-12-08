@@ -148,9 +148,9 @@ def main(*, hosted: bool = False):
         st.subheader("🧠 Models & Speech")
         gemini_model = st.selectbox(
             "Gemini Intelligence Model",
-            options=["gemini-3.1-flash-lite", "gemini-3.8-flash"],
+            options=list(dict.fromkeys([base_settings.gemini_flash_model, base_settings.gemini_pro_model])),
             index=0,
-            help="gemini-3.1-flash-lite provides fast response & high quota resilience. gemini-3.8-flash offers deep multi-step reasoning.",
+            help="Flash-Lite handles routine work. Flash is available for harder repair passes.",
         )
 
         whisper_engine = st.radio(
@@ -306,7 +306,7 @@ def main(*, hosted: bool = False):
             gemini_api_key=custom_gemini,
             runs_dir=runs_dir if hosted else None,
             gemini_flash_model=gemini_model,
-            gemini_pro_model=gemini_model,
+            gemini_pro_model=base_settings.gemini_pro_model,
             enable_local_mlx_whisper=(whisper_engine == "Local MLX Whisper (On-Device)"),
             enable_proactive_diagrams=enable_diagrams,
             enable_pen_cursor=enable_pen_cursor,
@@ -334,7 +334,9 @@ def main(*, hosted: bool = False):
                     run_id=f"web_{rid}",
                     progress_cb=on_progress,
                 )
-                status_box.update(label="✅ Annotation Video Rendered Successfully!", state="complete", expanded=False)
+                label = ("✅ Annotation Video Rendered Successfully!" if result.report.passed_all_gates
+                         else "⚠️ Needs review: video rendered, but not all checks passed.")
+                status_box.update(label=label, state="complete", expanded=False)
 
             st.session_state["pipeline_result"] = result
             if publish_as_sample:
@@ -343,7 +345,8 @@ def main(*, hosted: bool = False):
                     st.success("Your slide and audio are now available as a shared recent sample.")
                 except OSError:
                     st.warning("The video is ready, but the shared sample could not be saved.")
-            st.balloons()
+            if result.report.passed_all_gates:
+                st.balloons()
         except Exception as exc:
             if hosted:
                 status_box.update(label="Video generation failed", state="error")

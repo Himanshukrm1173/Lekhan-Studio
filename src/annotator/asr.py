@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import wave
 from pathlib import Path
@@ -238,42 +239,29 @@ def _sarvam_transcribe_chunk(chunk_wav: Path, api_key: str) -> tuple[str, list[d
             model="saaras:v4",
             language_code="hi-IN",
             mode="codemix",
-            with_timestamps=True,
+            timestamp_granularity="word",
         )
 
-    transcript = str(getattr(response, "transcript", "") or "").strip()
-    raw_words: list[dict] = []
-    # Support both `words` attribute and `timestamps` dict returned by different SDK versions
-    words_attr = getattr(response, "words", None)
-    if words_attr:
-        for item in words_attr:
-            txt = str(getattr(item, "text", "") or getattr(item, "word", "") or "").strip()
-            if txt:
-                raw_words.append(
-                    {
-                        "text": txt,
-                        "start": float(getattr(item, "start", 0.0) or 0.0),
-                        "end": float(getattr(item, "end", 0.0) or 0.0),
-                    }
-                )
-    else:
-        ts = getattr(response, "timestamps", None)
-        if isinstance(ts, dict):
-            w_list = ts.get("words") or []
-            s_list = ts.get("start_time_seconds") or []
-            e_list = ts.get("end_time_seconds") or []
-            for txt, st, en in zip(w_list, s_list, e_list):
-                t_str = str(txt).strip()
-                if t_str:
-                    raw_words.append({"text": t_str, "start": float(st), "end": float(en)})
-        elif ts is not None:
-            w_list = getattr(ts, "words", None) or []
-            s_list = getattr(ts, "start_time_seconds", None) or []
-            e_list = getattr(ts, "end_time_seconds", None) or []
-            for txt, st, en in zip(w_list, s_list, e_list):
-                t_str = str(txt).strip()
-                if t_str:
-                    raw_words.append({"text": t_str, "start": float(st), "end": float(en)})
+    return _parse_sarvam_word_response(response)
+
+
+def _parse_sarvam_word_response(response) -> tuple[str, list[dict]]:
+    """Only Sarvam's top-level word entries carry measured word boundaries."""
+    def field(obj, key, default=None):
+        return obj.get(key, default) if isinstance(obj, dict) else getattr(obj, key, default)
+
+    transcript = str(field(response, "transcript") or "").strip()
+    raw_words = []
+    for item in field(response, "words") or []:
+        txt = str(field(item, "text") or field(item, "word") or "").strip()
+        if not txt or len(txt.split()) != 1:
+            continue
+        try:
+            start, end = float(field(item, "start")), float(field(item, "end"))
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(start) and math.isfinite(end) and 0 <= start < end:
+            raw_words.append({"text": txt, "start": start, "end": end})
     return transcript, raw_words
 
 
@@ -409,9 +397,9 @@ def run_sarvam_asr(
     for _, c_start, c_end, c_txt, c_words in sorted(chunk_results, key=lambda x: x[0]):
         if c_txt:
             all_texts.append(c_txt)
-        # Subdivide coarse chunk-level outputs into real speech-energy word tokens
-        txt_word_count = len(c_txt.split()) if c_txt else 0
-        if (not c_words or (txt_word_count >= 5 and len(c_words) <= 2)) and c_txt:
+        # Estimated fallback timings must never be reported as measured Sarvam timings.
+        estimated = not c_words
+        if estimated and c_txt:
             c_words = _subdivide_chunk_by_energy(asr_wav_16k, c_start, c_end, c_txt)
 
         for cw in c_words:
@@ -423,8 +411,8 @@ def run_sarvam_asr(
                     text=cw["text"],
                     start=round(st, 3),
                     end=round(en, 3),
-                    confidence=0.95,
-                    source="sarvam",
+                    confidence=0.65 if estimated else 0.95,
+                    source="interpolated" if estimated else "sarvam",
                 )
             )
             idx += 1
@@ -447,12 +435,13 @@ def extract_acoustic_ear(
     if settings.sarvam_api_key:
         try:
             primary_text, primary_words = run_sarvam_asr(asr_wav_16k, settings.sarvam_api_key, pauses=pauses)
-            notes.append(f"Sarvam saaras:v4 produced {len(primary_words)} word tokens.")
+            measured = sum(w.source == "sarvam" for w in primary_words)
+            notes.append(f"Sarvam returned {measured} measured word timestamps; {len(primary_words)-measured} estimated.")
         except Exception as exc:
             notes.append(f"Sarvam ASR fallback triggered: {exc}")
 
     # Only run local MLX Whisper if Sarvam did not produce a transcript (avoids slow 1.5GB model load!)
-    if not primary_words and settings.enable_local_mlx_whisper:
+    if not any(w.source != "interpolated" for w in primary_words) and settings.enable_local_mlx_whisper:
         try:
             mlx_text, mlx_words = run_mlx_whisper_asr(asr_wav_16k, settings.whisper_mlx_model)
             notes.append(f"Local stable-ts[mlx] produced {len(mlx_words)} word tokens.")

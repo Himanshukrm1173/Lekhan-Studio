@@ -35,6 +35,7 @@ class MFrac:
 @dataclass
 class MSqrt:
     inner: "MathNode"
+    index: "MathNode | None" = None
 
 
 @dataclass
@@ -42,6 +43,7 @@ class MScript:
     base: "MathNode"
     sup: "MathNode | None" = None
     sub: "MathNode | None" = None
+    left: bool = False
 
 
 @dataclass
@@ -156,19 +158,25 @@ class _LatexParser:
 
         if cmd in ("left", "right"):
             return self._parse_group_or_atom()
+        if cmd == "prescript":
+            sup = self._parse_group_or_atom()
+            sub = self._parse_group_or_atom()
+            return MScript(base=self._parse_group_or_atom(), sup=sup, sub=sub, left=True)
         if cmd == "frac":
             num = self._parse_group_or_atom()
             den = self._parse_group_or_atom()
             return MFrac(num=num, den=den)
         if cmd == "sqrt":
-            # Optional [n] root index skipped cleanly if present
+            index = None
             self._skip_ws()
             if self.i < self.n and self.s[self.i] == "[":
                 end_br = self.s.find("]", self.i)
                 if end_br != -1:
+                    # The index changes the expression, so it must be visible.
+                    index = MText(self.s[self.i + 1:end_br].strip())
                     self.i = end_br + 1
             inner = self._parse_group_or_atom()
-            return MSqrt(inner=inner)
+            return MSqrt(inner=inner, index=index)
         if cmd in ("vec", "bar", "hat"):
             inner = self._parse_group_or_atom()
             return MAccent(inner=inner, kind=cmd)
@@ -319,6 +327,21 @@ def _layout_node(
         max_asc = base_box.ascent
         max_desc = base_box.descent
 
+        if node.left and node.sup is not None and node.sub is not None:
+            sup = _layout_node(node.sup, sub_fs, color, sub_sw, rng, event_id)
+            sub = _layout_node(node.sub, sub_fs, color, sub_sw, rng, event_id)
+            column = max(sup.width, sub.width)
+            sup_y = -font_size * 0.49
+            sub_y = font_size * 0.36
+            gap = font_size * 0.08
+            # Stroke order matches spoken n, C/P, r; both numbers stay left.
+            strokes = [*_shift_strokes(sup.strokes, column - sup.width, sup_y),
+                       *_shift_strokes(base_box.strokes, column + gap, 0),
+                       *_shift_strokes(sub.strokes, column - sub.width, sub_y)]
+            return _BoxedStrokes(strokes, column + gap + base_box.width,
+                                 max(max_asc, sup.ascent - sup_y),
+                                 max(max_desc, sub.descent + sub_y))
+
         if node.sup is not None:
             sup_box = _layout_node(node.sup, sub_fs, color, sub_sw, rng, event_id)
             sup_y = -max(base_box.ascent * 0.56, font_size * 0.44)
@@ -391,12 +414,17 @@ def _layout_node(
         ]
         rad_stroke = InkStroke(points=rad_pts, color=color, width=stroke_width, event_id=event_id)
         all_st = [rad_stroke] + _shift_strokes(inner.strokes, rad_w + font_size * 0.04, 0.0)
-        return _BoxedStrokes(
-            all_st,
-            rad_w + inner.width + right_pad + font_size * 0.06,
-            max(inner.ascent + top_pad + 4.0, -top_y + 4.0),
-            max(inner.descent, bot_y + 2.0),
-        )
+        width = rad_w + inner.width + right_pad + font_size * 0.06
+        ascent = max(inner.ascent + top_pad + 4.0, -top_y + 4.0)
+        if node.index is not None:
+            idx = _layout_node(node.index, font_size * 0.56, color,
+                               max(1.2, stroke_width * 0.72), rng, event_id)
+            inset = idx.width + font_size * 0.035
+            y = mid_y - font_size * 0.16
+            all_st = _shift_strokes(idx.strokes, 0, y) + _shift_strokes(all_st, inset, 0)
+            width += inset
+            ascent = max(ascent, idx.ascent - y)
+        return _BoxedStrokes(all_st, width, ascent, max(inner.descent, bot_y + 2.0))
 
     if isinstance(node, MAccent):
         inner = _layout_node(node.inner, font_size, color, stroke_width, rng, event_id)

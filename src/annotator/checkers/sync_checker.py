@@ -55,6 +55,14 @@ def verify_and_align_sync(
         for pause in transcript.pauses:
             if abs(pause.start - ev_cur.end_time) <= 0.20 and pause.duration >= 0.35:
                 extended = min(dur, next_start - 0.05, ev_cur.end_time + min(0.45, pause.duration * 0.6))
+                word_end = words_by_id.get(ev_cur.anchor_word_end_id)
+                word_start = words_by_id.get(ev_cur.anchor_word_start_id)
+                if (ev_cur.action in {"write_math", "write_text", "side_note", "strikethrough"}
+                        and word_start is not None and word_end is not None
+                        and word_start.source != "interpolated" and word_end.source != "interpolated"):
+                    # Pauses may smooth unanchored animation, but must not make
+                    # measured writing miss its separate encoded ink check.
+                    extended = min(extended, max(word_end.end, word_start.start + 0.25))
                 if extended > ev_cur.end_time + 0.05:
                     events[i] = ev_cur.model_copy(update={"end_time": round(extended, 3)})
                     _distribute_event_timing(strokes_by_event.get(ev_cur.id, []), ev_cur.start_time, extended)

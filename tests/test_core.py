@@ -39,15 +39,21 @@ from annotator.schema import (
 from annotator.web import app
 
 
-SAMPLE_IMG = Path(
-    "/Users/himanshukumar/.gemini/antigravity/brain/667418ce-48c0-4a59-a33c-cf002b3c5b3a/.user_uploaded/media_1796039742933_dfc146a1.jpg"
-)
-SAMPLE_AUDIO = Path(
-    "/Users/himanshukumar/.gemini/antigravity/brain/667418ce-48c0-4a59-a33c-cf002b3c5b3a/.user_uploaded/media_1796039747664_f9049c95.mpeg"
-)
-SCRATCH_DIR = Path(
-    "/Users/himanshukumar/.gemini/antigravity/brain/667418ce-48c0-4a59-a33c-cf002b3c5b3a/scratch/test_outputs"
-)
+@pytest.fixture(scope="session")
+def sample_media(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    tmp_path = tmp_path_factory.mktemp("fixture-media")
+    sample_img = tmp_path / "sample.png"
+    slide = np.full((720, 1280, 3), 255, dtype=np.uint8)
+    for text, y in [("Find the distance between A (1, 2) and B (4, 6).", 105),
+                    ("A. 3 units", 175), ("B. 4 units", 225),
+                    ("C. 5 units", 275), ("D. 7 units", 325)]:
+        cv2.putText(slide, text, (35, y), cv2.FONT_HERSHEY_SIMPLEX, 1.05, (0, 0, 0), 2)
+    assert cv2.imwrite(str(sample_img), slide)
+    sample_audio = tmp_path / "sample.mp3"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+        "aevalsrc=0.12*sin(2*PI*440*t)*lt(mod(t\\,4)\\,2):s=16000:d=71",
+        str(sample_audio)], check=True)
+    return sample_img, sample_audio
 
 
 @pytest.mark.parametrize("output_height", [720, 1080])
@@ -141,9 +147,10 @@ def test_math_layout_unicode_and_2d_boxes() -> None:
         assert bbox.width > 20.0 and bbox.height > 10.0
 
 
-def test_rough_diagrams_all_categories() -> None:
+def test_rough_diagrams_all_categories(sample_media: tuple[Path, Path]) -> None:
+    sample_img, _ = sample_media
     palette = ColorPalette()
-    zone = analyze_slide_layout(SAMPLE_IMG).diagram_zone
+    zone = analyze_slide_layout(sample_img).diagram_zone
 
     # 1. Coordinate Geometry + Right Triangle
     coord_spec = DiagramSpec(
@@ -185,13 +192,14 @@ def test_rough_diagrams_all_categories() -> None:
     assert len(st3) > 10
 
 
-def test_sample_audio_normalization_and_end_to_end_render(tmp_path: Path) -> None:
-    layout = analyze_slide_layout(SAMPLE_IMG)
+def test_sample_audio_normalization_and_end_to_end_render(tmp_path: Path, sample_media: tuple[Path, Path]) -> None:
+    sample_img, sample_audio = sample_media
+    layout = analyze_slide_layout(sample_img)
     role_map = {el.role: el for el in layout.elements}
     assert "option_A" in role_map and "option_C" in role_map
     assert layout.diagram_zone.x2 > layout.width * 0.90
 
-    master_wav, asr_wav, dur = normalize_audio(SAMPLE_AUDIO, tmp_path)
+    master_wav, asr_wav, dur = normalize_audio(sample_audio, tmp_path)
     assert 70.0 < dur < 72.0
     pauses = detect_pauses(asr_wav)
     assert len(pauses) >= 1
@@ -206,7 +214,7 @@ def test_sample_audio_normalization_and_end_to_end_render(tmp_path: Path) -> Non
     fmt = json.loads(probe.stdout)["format"]
     assert abs(float(fmt.get("start_time", 0.0))) < 0.001
 
-    # Build representative Sample 1 AnnotationPlan matching Audio_copy.mpeg timings
+    # Build a representative plan for the synthetic 71-second fixture.
     q_el = next(e for e in layout.elements if e.role == "question_text")
     plan = AnnotationPlan(
         summary="Distance between A(1,2) and (4,6)",
@@ -249,15 +257,14 @@ def test_sample_audio_normalization_and_end_to_end_render(tmp_path: Path) -> Non
 
     # Verify sync checker & render final 100% snapshot + full MP4 into scratch for visual inspection
     tr = VerifiedTranscript(full_text="test", duration_sec=dur, words=[WordToken(id=0, text="d", start=18.0, end=18.3)], pauses=pauses)
-    settings = get_settings(output_fps=15)  # 15fps fast smoke render in unit test
+    settings = get_settings(output_fps=15, use_videotoolbox=False)
     plan, scene, sync_res = verify_and_align_sync(plan, scene, tr, settings)
     assert sync_res.passed
 
-    SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
-    snap_path = render_snapshot(SAMPLE_IMG, scene, dur, SCRATCH_DIR / "sample1_final_preview.png")
+    snap_path = render_snapshot(sample_img, scene, dur, tmp_path / "sample1_final_preview.png")
     assert snap_path.exists()
 
-    mp4_path = render_video_mp4(SAMPLE_IMG, master_wav, scene, dur, SCRATCH_DIR / "sample1_smoke.mp4", settings)
+    mp4_path = render_video_mp4(sample_img, master_wav, scene, dur, tmp_path / "sample1_smoke.mp4", settings)
     assert mp4_path.exists() and mp4_path.stat().st_size > 100_000
 
 
@@ -274,8 +281,9 @@ def test_web_api_health_and_validation() -> None:
     assert response.status_code == 422
 
 
-def test_energy_word_subdivision_and_inline_baseline_and_gates(tmp_path: Path) -> None:
-    _, asr_wav, _ = normalize_audio(SAMPLE_AUDIO, tmp_path)
+def test_energy_word_subdivision_and_inline_baseline_and_gates(tmp_path: Path, sample_media: tuple[Path, Path]) -> None:
+    sample_img, sample_audio = sample_media
+    _, asr_wav, _ = normalize_audio(sample_audio, tmp_path)
     chunk_text = "Hello students find the distance between the points A one two and four six"
     sub_words = _subdivide_chunk_by_energy(asr_wav, 0.0, 12.0, chunk_text)
     assert len(sub_words) == len(chunk_text.split())
@@ -283,7 +291,7 @@ def test_energy_word_subdivision_and_inline_baseline_and_gates(tmp_path: Path) -
     assert all((w["end"] - w["start"]) < 3.0 for w in sub_words)
 
     # Test inline_right term-by-term baseline alignment
-    layout = analyze_slide_layout(SAMPLE_IMG)
+    layout = analyze_slide_layout(sample_img)
     terms = ["x^2", "+ x", "- 2x", "- 2", "= x^2", "+ 3x", "- x", "- 3"]
     events = [
         AnnotationEvent(
@@ -327,8 +335,9 @@ def test_energy_word_subdivision_and_inline_baseline_and_gates(tmp_path: Path) -
     assert not sync_res.passed
 
 
-def test_1_to_1_clause_coverage_and_anti_lumping() -> None:
-    layout = analyze_slide_layout(SAMPLE_IMG)
+def test_1_to_1_clause_coverage_and_anti_lumping(sample_media: tuple[Path, Path]) -> None:
+    sample_img, _ = sample_media
+    layout = analyze_slide_layout(sample_img)
     words = [
         WordToken(id=i, text=f"w{i}", start=i * 0.8, end=(i + 1) * 0.8)
         for i in range(30)
@@ -382,8 +391,9 @@ def test_1_to_1_clause_coverage_and_anti_lumping() -> None:
     assert sync_res.passed
 
 
-def test_fractions_no_vertical_overlap_and_multicolumn_and_auto_erase(tmp_path: Path) -> None:
-    layout = analyze_slide_layout(SAMPLE_IMG)
+def test_fractions_no_vertical_overlap_and_multicolumn_and_auto_erase(tmp_path: Path, sample_media: tuple[Path, Path]) -> None:
+    sample_img, _ = sample_media
+    layout = analyze_slide_layout(sample_img)
 
     # 1. Test tall inline_right fractions do NOT overlap subsequent rows
     frac_events = []
@@ -439,7 +449,7 @@ def test_fractions_no_vertical_overlap_and_multicolumn_and_auto_erase(tmp_path: 
     # Auto-erase: early strokes should get erase_time before later steps restart
     erased = [s for s in many_scene.strokes if s.erase_time is not None]
     assert len(erased) > 0, "Expected auto-erase on overflowing columns!"
-    snap_after = render_snapshot(SAMPLE_IMG, many_scene, 49.0, tmp_path / "after_erase.png")
+    snap_after = render_snapshot(sample_img, many_scene, 49.0, tmp_path / "after_erase.png")
     assert snap_after.exists()
 
 

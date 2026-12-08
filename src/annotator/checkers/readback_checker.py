@@ -133,6 +133,8 @@ TASK:
             score = min(score, 0.89)
 
         all_issues = list(scene.layout_warnings) + rb.visual_defects + rb.math_or_sign_mismatches
+        if all_issues:
+            score = min(score, 0.89)
         comparisons: list[ReadbackComparison] = []
         for idx, frac in enumerate(fracs):
             expected_ev = [
@@ -159,7 +161,7 @@ TASK:
             best_comparisons = comparisons
             best_issues = all_issues
 
-        if score >= settings.min_checker_score and not scene.layout_warnings:
+        if score >= settings.min_checker_score and not all_issues:
             break
 
         if attempt == settings.max_checker_retries:
@@ -184,7 +186,7 @@ TASK:
         checker_name="AI Checker 3 — Blind Stylus Vision Readback Gate",
         attempt=attempts_used,
         score=round(best_score, 4),
-        passed=best_score >= settings.min_checker_score,
+        passed=best_score >= settings.min_checker_score and not best_issues,
         issues=best_issues,
         repairs_applied=repairs_applied,
         details={

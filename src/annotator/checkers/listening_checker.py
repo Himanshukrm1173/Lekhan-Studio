@@ -12,6 +12,7 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from annotator.asr import slice_audio_window
+from annotator.checkers.coverage import assess_acoustic_coverage, transcript_for_planning
 from annotator.config import Settings
 from annotator.llm import generate_with_fallback, make_genai_client
 from annotator.schema import (
@@ -42,6 +43,15 @@ class _RelistenPatchOut(BaseModel):
     repaired_text: str
     confidence: float = Field(ge=0.0, le=1.0)
     note: str = ""
+    clip_start: float | None = None
+    clip_end: float | None = None
+
+
+def _patch_in_target(patch: _RelistenPatchOut, expected_id: int, clip_lo: float, clip_hi: float) -> bool:
+    # Evidence in the surrounding context must never repair a different cue.
+    return (patch.segment_id == expected_id and bool(patch.repaired_text.strip())
+            and patch.clip_start is not None and patch.clip_end is not None
+            and clip_lo <= patch.clip_start < patch.clip_end <= clip_hi)
 
 
 def _format_words_compact(words: list[WordToken], max_words: int = 600) -> str:
@@ -55,10 +65,12 @@ def _format_slide_ocr(layout: SlideLayout) -> str:
     return "\n".join(f"- ({el.role}) {el.text}" for el in layout.elements)
 
 
-def _upload_or_bytes(client: genai.Client, audio_path: Path, mime_type: str = "audio/wav"):
+def _upload_or_bytes(client: genai.Client | None, audio_path: Path, mime_type: str = "audio/wav"):
     data = audio_path.read_bytes()
     if len(data) <= 15 * 1024 * 1024:
         return types.Part.from_bytes(data=data, mime_type=mime_type)
+    if client is None:
+        raise ValueError("Audio is too large for NVIDIA-only processing. Use a shorter clip or configure Gemini.")
     return client.files.upload(file=str(audio_path))
 
 
@@ -107,8 +119,8 @@ def listen_and_verify(
     secondary_asr = acoustic_ear.get("secondary_text", "")
     ear_notes: list[str] = list(acoustic_ear.get("notes", []))
 
-    if not settings.gemini_api_key:
-        raise ValueError("GEMINI_API_KEY is required for Multimodal Listening & AI Checker 1.")
+    if not settings.has_generation_provider:
+        raise ValueError("Add GEMINI_API_KEY or NVIDIA_API_KEY to the local .env.")
 
     client = make_genai_client(settings.gemini_api_key, timeout_ms=35000)
     compact_mp3 = _make_compact_mp3(master_wav, work_dir)
@@ -141,7 +153,7 @@ INSTRUCTIONS:
 - Produce exact chronological TranscriptSegment items covering the ENTIRE audio from 0s to {duration_sec:.2f}s.
 - Use the `draw_diagram` intent only when the teacher introduces or draws a new visual needed for the explanation. Use the relevant speech intent for passing references or explanations of a figure already on the slide.
 - Resolve Hinglish math phrasing faithfully (keep natural Hinglish/English readable, e.g. write mathematical expressions clearly like "6t^2 - t^3", "(4 - 1)^2", "ds/dt", "under root 25").
-- Do NOT "fix" a genuine mathematical slip-of-tongue made by the teacher in this transcript — transcribe literally what the teacher ACTUALLY SPOKE here (a separate STEM Brain handles autocorrection later!). Only fix Ear A's *ASR mishearings* vs what the teacher truly uttered.
+- Do NOT "fix" a genuine mathematical slip-of-tongue made by the teacher in this transcript — transcribe literally what the teacher ACTUALLY SPOKE here (the separate STEM Brain checks correctness without changing the narration). Only fix Ear A's *ASR mishearings* vs what the teacher truly uttered.
 - For EVERY segment, you MUST set `word_start_id` and `word_end_id` pointing to the matching Ear A token IDs from the numbered list above, and set start/end seconds strictly matching those word boundaries.
 """
 
@@ -149,7 +161,7 @@ INSTRUCTIONS:
     try:
         ear_b_resp = generate_with_fallback(
             client,
-            settings.gemini_pro_model,
+            settings.gemini_flash_model,
             contents=[audio_part, img_part, ear_b_prompt],
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -164,7 +176,7 @@ INSTRUCTIONS:
         ear_notes.append(f"Gemini audio fallback to Ear A + Slide Vision grounding: {exc}")
         ear_b_resp = generate_with_fallback(
             client,
-            settings.gemini_pro_model,
+            settings.gemini_flash_model,
             contents=[img_part, ear_b_prompt],
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
@@ -244,15 +256,33 @@ INSTRUCTIONS:
         attempts=1,
     )
 
-    # AI Checker 1 Loop (max 3 attempts, Best-of-N monotonic tracking)
+    covered, eligible = assess_acoustic_coverage(best_transcript)
+    initial_coverage = {"initial_words_covered": covered, "initial_words_eligible": eligible}
+    if not eligible:
+        return best_transcript, CheckerResult(
+            checker_name="AI Checker 1 — Dual-Ear Listening Gate",
+            score=0.0, passed=False,
+            issues=["No measured word timeline was available for an independent audit."],
+            details=initial_coverage,
+        )
+    rebuilt_from_acoustic = covered / eligible < 0.85
+    if rebuilt_from_acoustic:
+        # Ear B's timings were unusable. Audit the measured acoustic clauses
+        # against the actual audio instead of passing them by construction or
+        # asking a repair model to invent timing for the old clauses.
+        best_transcript, _, _ = transcript_for_planning(best_transcript)
+
+    candidate = best_transcript
+    # Keep the audit attached to the exact, immutable candidate it scored.
     best_score = -1.0
     repairs_applied: list[str] = []
-    last_issues: list[str] = []
+    best_issues: list[str] = []
+    best_accepted = False
 
     for attempt in range(1, settings.max_checker_retries + 1):
         seg_dump = "\n".join(
             f"Seg {s.id} [{s.start:.2f}-{s.end:.2f}s] (conf={s.confidence:.2f}): {s.text} | raw_asr: {s.raw_asr_text}"
-            for s in best_transcript.segments
+            for s in candidate.segments
         )
         audit_prompt = f"""You are AI Checker 1 (Listening Accuracy Auditor).
 Compare the raw audio, slide image, Ear A ASR, and the candidate transcript segments.
@@ -261,6 +291,9 @@ Identify any segment where the candidate transcript might have misheard the audi
 
 SLIDE OCR:
 {ocr_summary}
+
+MEASURED ACOUSTIC WORD TIMELINE:
+{word_index_text}
 
 CANDIDATE SEGMENTS:
 {seg_dump}
@@ -281,22 +314,30 @@ List any questionable segment IDs in flagged_segment_ids."""
         )
         audit = _CheckerAuditOut.model_validate_json(audit_resp.text)
         score = float(audit.listening_score)
-        last_issues = list(audit.issues)
-
-        if score > best_score:
+        candidate_covered, candidate_eligible = assess_acoustic_coverage(candidate)
+        accepted = (use_audio_in_gemini and score >= settings.min_checker_score
+                    and not audit.flagged_segment_ids and not audit.issues
+                    and bool(candidate_eligible) and candidate_covered / candidate_eligible >= 0.85)
+        if accepted or score > best_score:
             best_score = score
-            best_transcript = best_transcript.model_copy(
+            best_accepted = accepted
+            best_issues = list(audit.issues)
+            if not use_audio_in_gemini:
+                best_issues.append("Text/slide fallback is not independent audio evidence.")
+            if audit.flagged_segment_ids:
+                best_issues.append(f"Flagged segment IDs: {audit.flagged_segment_ids}")
+            best_transcript = candidate.model_copy(
                 update={"listening_score": score, "attempts": attempt}
             )
 
-        if score >= settings.min_checker_score and not audit.flagged_segment_ids:
+        if accepted:
             break
 
         if attempt == settings.max_checker_retries or not audit.flagged_segment_ids:
             break
 
         # Parallel Zoomed Re-Listen on flagged segments only (crop [t-1.5s, t+1.5s])
-        repaired_segments = list(best_transcript.segments)
+        repaired_segments = list(candidate.segments)
         target_seg_ids = [sid for sid in audit.flagged_segment_ids[:4] if 0 <= sid < len(repaired_segments)]
 
         def _relisten_one(seg_id: int) -> tuple[int, _RelistenPatchOut]:
@@ -305,18 +346,17 @@ List any questionable segment IDs in flagged_segment_ids."""
             slice_audio_window(master_wav, seg.start, seg.end, clip_path, pad_sec=1.5, total_duration=duration_sec)
             clip_part = _upload_or_bytes(client, clip_path, "audio/wav")
 
-            patch_prompt = f"""Zoomed Re-Listen for Segment {seg_id} (audio window around {seg.start:.2f}s - {seg.end:.2f}s).
-Previous text: "{seg.text}"
-Issue flagged: {'; '.join(audit.issues)}
-Slide context:
-{ocr_summary}
-
-Listen very carefully to this short audio clip and return the exact spoken words/math for Segment {seg_id}."""
-
+            origin = max(0.0, seg.start - 1.5)
+            clip_lo, clip_hi = seg.start - origin, seg.end - origin
+            patch_prompt = f"""Blind re-listen, segment ID {seg_id}.
+Audio time zero is the start of this supplied clip. Transcribe ONLY what is actually heard
+between clip-relative seconds {clip_lo:.3f} and {clip_hi:.3f}. The rest is context only.
+Return clip_start and clip_end (seconds relative to this clip) covering the exact returned spoken words.
+Do not infer omitted signs or terms from context. If unclear, report it without proposing a repair."""
             patch_resp = generate_with_fallback(
                 client,
                 settings.gemini_pro_model,
-                contents=[clip_part, img_part, patch_prompt],
+                contents=[clip_part, patch_prompt],
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=_RelistenPatchOut,
@@ -329,6 +369,10 @@ Listen very carefully to this short audio clip and return the exact spoken words
             with ThreadPoolExecutor(max_workers=min(4, len(target_seg_ids))) as pool:
                 for seg_id, patch in pool.map(_relisten_one, target_seg_ids):
                     seg = repaired_segments[seg_id]
+                    origin = max(0.0, seg.start - 1.5)
+                    if not _patch_in_target(patch, seg_id, seg.start - origin, seg.end - origin):
+                        repairs_applied.append(f"Seg {seg_id}: skipped repair without in-window audio evidence.")
+                        continue
                     repaired_segments[seg_id] = seg.model_copy(
                         update={
                             "text": patch.repaired_text,
@@ -340,7 +384,7 @@ Listen very carefully to this short audio clip and return the exact spoken words
                     repairs_applied.append(f"Attempt {attempt} re-listened Seg {seg_id}: {patch.note or patch.repaired_text}")
 
         candidate_full = " ".join(s.text for s in repaired_segments)
-        best_transcript = best_transcript.model_copy(
+        candidate = candidate.model_copy(
             update={
                 "segments": repaired_segments,
                 "full_text": candidate_full,
@@ -352,14 +396,16 @@ Listen very carefully to this short audio clip and return the exact spoken words
         checker_name="AI Checker 1 — Dual-Ear Listening Gate",
         attempt=best_transcript.attempts,
         score=round(best_transcript.listening_score, 4),
-        passed=best_transcript.listening_score >= settings.min_checker_score,
-        issues=last_issues,
+        passed=best_accepted,
+        issues=best_issues,
         repairs_applied=repairs_applied,
         details={
             "language_mix": best_transcript.language_mix,
             "word_count": len(words),
             "pause_count": len(pauses),
             "segment_count": len(best_transcript.segments),
+            **initial_coverage,
+            "rebuilt_from_acoustic": rebuilt_from_acoustic,
         },
     )
     return best_transcript, checker_result

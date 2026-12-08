@@ -9,6 +9,8 @@ from typing import Optional
 import numpy as np
 import sympy as sp
 
+from annotator.safe_math import parse_math
+
 from annotator.ink.glyphs import InkStroke, _catmull_rom_subdivide, text_to_ink_strokes
 from annotator.ink.math_layout import layout_math_expression
 from annotator.schema import BBox, ColorPalette, DiagramPrimitive, DiagramSpec
@@ -142,7 +144,9 @@ def _safe_eval_expr(expr: str, xs: np.ndarray) -> Optional[np.ndarray]:
     cleaned = expr.replace("^", "**").replace("−", "-").strip()
     try:
         x_sym, t_sym = sp.symbols("x t")
-        parsed = sp.sympify(cleaned)
+        parsed = parse_math(cleaned, allow_equation=False)
+        if parsed is None or not parsed.free_symbols <= {x_sym, t_sym} or len(parsed.free_symbols) > 1:
+            return None
         free = parsed.free_symbols
         var = t_sym if (t_sym in free and x_sym not in free) else x_sym
         fn = sp.lambdify(var, parsed, modules=["numpy"])

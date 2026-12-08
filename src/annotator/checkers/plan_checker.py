@@ -10,6 +10,8 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from annotator.brain import _safe_sympy_parse, latex_to_sympy_candidate
+from annotator.checkers.coverage import MATH_INTENTS, covers_written_clause
+from annotator.checkers.evidence import audit_plan_evidence
 from annotator.config import Settings
 from annotator.llm import generate_with_fallback, make_genai_client
 from annotator.planner import generate_annotation_plan
@@ -103,13 +105,14 @@ def _deterministic_plan_audit(
                 f"Event {ev.id} spans {ev.end_time - ev.start_time:.1f}s (>8s); split into term-by-term inline_right micro-steps."
             )
 
-    math_intents = {"state_formula", "substitute_values", "calculate_step", "conclude_answer"}
+    math_intents = MATH_INTENTS
     skipped_clauses = 0
     for seg in transcript.segments:
         if (seg.intent in math_intents and (seg.end - seg.start) >= 1.2) or (seg.end - seg.start) >= 3.0:
             covered = any(
+                covers_written_clause(ev, seg) if seg.intent in math_intents else
                 ev.action != "draw_diagram"
-                and not (ev.end_time < seg.start - 0.8 or ev.start_time > seg.end + 0.8)
+                and min(ev.end_time, seg.end) > max(ev.start_time, seg.start)
                 for ev in plan.events
             )
             if not covered:
@@ -169,6 +172,8 @@ def plan_and_verify(
             candidate, layout, brain, transcript, settings.enable_proactive_diagrams
         )
 
+        det_issues.extend(audit_plan_evidence(candidate,brain,transcript))
+
         events_dump = "\n".join(
             f"- {e.id} [{e.start_time:.2f}-{e.end_time:.2f}s] {e.action} "
             f"(target={e.target_element_id}, latex={e.latex!r}, text={e.text!r}, "
@@ -194,7 +199,7 @@ DETERMINISTIC CHECKS FOUND:
 
 Audit rigorously:
 1. Is EVERY spoken formula, substitution, intermediate step, side note, and final answer represented accurately?
-2. Are all + / - signs and arithmetic accurate (autocorrected if teacher slipped)?
+2. Check correctness separately from narration fidelity. Flag spoken math errors or a slide/audio conflict for review; never ask the planner to rewrite the teacher. Flag equivalent but changed notation too (e.g., 7/2 rendered as 3.5).
 3. Do events appear ONLY when spoken (no premature spoilers)?
 4. IMPORTANT: Events with `is_proactive_diagram=True` (or `draw_diagram` matching the Brain's `proactive_diagram`) are INTENTIONAL unspoken visual diagrams — NEVER penalize or ask to remove a proactive `draw_diagram` event just because the audio did not explicitly ask to draw it!
 5. Score `plan_score` (0.0 to 1.0): only >= 0.95 if deterministic issues are empty AND coverage/math/timing are crisp."""
@@ -223,13 +228,13 @@ Audit rigorously:
             + audit.spoiler_violations
         )
 
-        if score > best_score:
+        if (not all_issues and score >= settings.min_checker_score) or score > best_score:
             best_score = score
             best_plan = candidate
             best_issues = all_issues
             best_stats = det_stats
 
-        if score >= settings.min_checker_score and not det_issues:
+        if score >= settings.min_checker_score and not all_issues:
             break
 
         if attempt < settings.max_checker_retries:
@@ -241,7 +246,7 @@ Audit rigorously:
         checker_name="AI Checker 2 — SymPy Math, Sign & Plan Coverage Gate",
         attempt=attempts_used,
         score=round(best_score, 4),
-        passed=best_score >= settings.min_checker_score and not any("SymPy" in i for i in best_issues),
+        passed=best_score >= settings.min_checker_score and not best_issues,
         issues=best_issues,
         repairs_applied=repairs_applied,
         details=best_stats,
