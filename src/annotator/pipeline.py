@@ -17,6 +17,10 @@ from annotator.checkers.encoded import audit_encoded_ink
 from annotator.checkers.evidence import audit_plan_evidence, audit_visible_ink
 from annotator.checkers.listening_checker import listen_and_verify
 from annotator.checkers.plan_checker import plan_and_verify
+from annotator.checkers.spoken_steps import (
+    SpokenChecklist, audit_spoken_steps, build_spoken_checklist, checklist_windows, merge_spoken_repairs,
+)
+from annotator.planner import generate_annotation_plan
 from annotator.checkers.readback_checker import verify_stylus_readback
 from annotator.checkers.sync_checker import verify_and_align_sync
 from annotator.config import Settings
@@ -36,6 +40,13 @@ from annotator.schema import (
 
 
 ProgressCallback = Optional[Callable[[str, float, str], None]]
+
+
+class IncompleteLessonError(RuntimeError):
+    """A lesson has no written working and cannot produce an export."""
+    def __init__(self, issues):
+        self.issues = list(issues)
+        super().__init__("The math worksheet has no written solution in its annotation plan. No video was exported.")
 
 
 @dataclass
@@ -282,6 +293,14 @@ def finish_annotation_export(
     notify = notify or (lambda stage, pct, msg: None)
     # Stage 3 + AI Checker 2: Intelligent Stylus Planner & SymPy Sign/Coverage Gate
     notify("checker2", 58.0, "Choreographing strokes/diagrams & verifying math signs (AI Checker 2)...")
+    # Independent of both the worksheet type and the plan's own event list.
+    checklist = (build_spoken_checklist(transcript, settings) if run_blind_readback else
+                 SpokenChecklist(steps=[], uncertainties=["This replay did not run the independent spoken-step checklist."]))
+    windows, checklist_issues = checklist_windows(checklist, transcript)
+    if brain.subject == "math" and not windows:
+        checklist_issues.append("No independently verified math steps available for this lesson.")
+    (run_dir / "spoken_step_checklist.json").write_text(checklist.model_dump_json(indent=2), encoding="utf-8")
+    tolerance = max(.22, settings.max_sync_drift_ms / 1000 + .07)
     sign_plan = plan_sign_gaps(layout, transcript)
     amgm_plan = plan_amgm_bound(layout, transcript) if sign_plan is None else None
     captain_plan = plan_captain_selection(layout, transcript, local_img)
@@ -329,6 +348,20 @@ def finish_annotation_export(
                        "Teacher first says AM > GM and later AM ≥ GM; the spoken forms were preserved."],
         })
 
+    missing, _, issues = audit_spoken_steps(plan, windows, tolerance)
+    if missing and not checklist_issues and run_blind_readback:
+        try:
+            proposed = generate_annotation_plan(
+                image_path=local_img, layout_debug_path=layout_debug, layout=layout,
+                transcript=transcript, brain=brain, settings=settings,
+                repair_feedback=("Repair only the missing, explicitly spoken math listed below. "
+                                 "Keep measured timestamps and notation; do not re-solve or change other steps.\n"
+                                 + "\n".join(issues[:20])),
+            )
+            plan = merge_spoken_repairs(plan, proposed, windows, tolerance)
+        except Exception as exc:
+            checklist_issues.append(f"Targeted step repair was unavailable ({type(exc).__name__}).")
+
     # Stage 4 + AI Checker 3: Rough-Skia/Bezier Layout + Blind Stylus Vision Readback Gate
     notify("checker3", 72.0, "Synthesizing stylus ink & running Blind Vision Readback (AI Checker 3)...")
     if run_blind_readback:
@@ -358,6 +391,9 @@ def finish_annotation_export(
     timing_evidence += audit_relocated_terms(plan)
     if captain_plan is not None:
         timing_evidence += audit_captain_selection(plan)
+    _, matched_steps, step_issues = audit_spoken_steps(plan, windows, tolerance)
+    spoken_issues = list(dict.fromkeys([*checklist_issues, *step_issues]))
+    timing_evidence += spoken_issues
     if visible_issues or timing_evidence:
         sync_check = sync_check.model_copy(update={
             "passed": False, "score": min(sync_check.score, 0.89),
@@ -365,7 +401,7 @@ def finish_annotation_export(
         })
     (run_dir / "annotation_plan.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
     if brain.subject == "math" and not _has_written_solution(plan):
-        raise RuntimeError("The math worksheet has no written solution in its annotation plan. No video was exported.")
+        raise IncompleteLessonError(spoken_issues)
 
 
     autocorrections = [
@@ -429,7 +465,10 @@ def finish_annotation_export(
         "score": min(sync_check.score, 0.89) if encoded_issues else sync_check.score,
         "issues": [*sync_check.issues, *encoded_issues],
         "details": {**sync_check.details, "encoded_events_verified": encoded_verified,
-                    "encoded_ink_issues": encoded_issues},
+                    "encoded_ink_issues": encoded_issues,
+                    "spoken_steps_required": len(windows),
+                    "spoken_steps_matched_in_plan": len(matched_steps),
+                    "spoken_step_issues": spoken_issues},
     })
     report = report.model_copy(update={
         "passed_all_gates": report.passed_all_gates and not encoded_issues,

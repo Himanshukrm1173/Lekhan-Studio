@@ -20,7 +20,7 @@ os.environ.setdefault("STREAMLIT_BROWSER_GATHER_USAGE_STATS", "false")
 import streamlit as st
 
 from annotator.config import get_settings
-from annotator.pipeline import PipelineResult, run_pipeline
+from annotator.pipeline import IncompleteLessonError, PipelineResult, run_pipeline
 from annotator.schema import VerificationReport
 
 
@@ -347,6 +347,12 @@ def main(*, hosted: bool = False):
                     st.warning("The video is ready, but the shared sample could not be saved.")
             if result.report.passed_all_gates:
                 st.balloons()
+        except IncompleteLessonError as exc:
+            st.session_state["pipeline_result"] = None
+            status_box.update(label="Needs review: no written solution", state="error")
+            st.warning("The lesson has no written working. No video was exported.")
+            for issue in exc.issues[:20]:
+                st.text(issue)
         except Exception as exc:
             if hosted:
                 status_box.update(label="Video generation failed", state="error")
@@ -390,6 +396,16 @@ def main(*, hosted: bool = False):
                 """,
                 unsafe_allow_html=True,
             )
+
+            diagnostics = result.report.timing_diagnostics
+            spoken_issues = diagnostics.get("spoken_step_issues", [])
+            if spoken_issues:
+                st.warning("Spoken steps need review. This export is a preview, not a verified lesson.")
+                for issue in spoken_issues[:20]:
+                    st.text(issue)
+            if diagnostics.get("spoken_steps_required"):
+                st.caption(f"Spoken steps matched in plan: {diagnostics['spoken_steps_matched_in_plan']}"
+                           f"/{diagnostics['spoken_steps_required']}. See sync status for final MP4 verification.")
 
             # Verification Gate Badges
             rep = result.report
