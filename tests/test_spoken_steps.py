@@ -151,3 +151,16 @@ def test_pipeline_does_not_report_success_when_only_final_answer_is_drawn(tmp_pa
             brain=brief,transcript=transcript,listening_check=gate,settings=Settings(_env_file=None),notify=None)
         assert out.report.passed_all_gates is passed
         assert bool(out.report.timing_diagnostics["spoken_step_issues"]) is not passed
+
+    def unavailable(**kwargs):
+        raise RuntimeError("provider response was truncated")
+    monkeypatch.setattr(pipeline,"verify_stylus_readback",unavailable)
+    monkeypatch.setattr(pipeline,"resolve_scene_layout",lambda *a: object())
+    out = pipeline.finish_annotation_export(
+        run_dir=tmp_path,final_mp4=tmp_path/"preview.mp4",local_img=tmp_path/"slide.png",
+        master_wav=tmp_path/"sound.wav",duration_sec=8,layout=layout,layout_debug=tmp_path/"layout.png",
+        brain=brief,transcript=transcript,listening_check=gate,settings=Settings(_env_file=None),notify=None)
+    assert out.output_mp4.is_file()
+    assert not out.report.passed_all_gates
+    assert not out.report.readback_check.passed
+    assert "preview, not a verified export" in out.report.readback_check.issues[0]

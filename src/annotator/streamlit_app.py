@@ -399,6 +399,9 @@ def main(*, hosted: bool = False):
 
             diagnostics = result.report.timing_diagnostics
             spoken_issues = diagnostics.get("spoken_step_issues", [])
+            if result.report.readback_check.checker_name == "Vision readback unavailable":
+                for issue in result.report.readback_check.issues:
+                    st.text(issue)
             if spoken_issues:
                 st.warning("Spoken steps need review. This export is a preview, not a verified lesson.")
                 for issue in spoken_issues[:20]:

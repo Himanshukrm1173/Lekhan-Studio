@@ -364,23 +364,29 @@ def finish_annotation_export(
 
     # Stage 4 + AI Checker 3: Rough-Skia/Bezier Layout + Blind Stylus Vision Readback Gate
     notify("checker3", 72.0, "Synthesizing stylus ink & running Blind Vision Readback (AI Checker 3)...")
+    readback_error = None
     if run_blind_readback:
-        plan, scene, readback_check, readback_comparisons = verify_stylus_readback(
-            image_path=local_img,
-            layout_debug_path=layout_debug,
-            layout=layout,
-            transcript=transcript,
-            brain=brain,
-            plan=plan,
-            work_dir=run_dir,
-            settings=settings.model_copy(update={"max_checker_retries": 1}) if used_deterministic_plan else settings,
-        )
-    else:
+        try:
+            plan, scene, readback_check, readback_comparisons = verify_stylus_readback(
+                image_path=local_img,
+                layout_debug_path=layout_debug,
+                layout=layout,
+                transcript=transcript,
+                brain=brain,
+                plan=plan,
+                work_dir=run_dir,
+                settings=settings.model_copy(update={"max_checker_retries": 1}) if used_deterministic_plan else settings,
+            )
+        except Exception as exc:
+            readback_error = type(exc).__name__
+    if not run_blind_readback or readback_error:
         scene = resolve_scene_layout(layout, plan)
         readback_comparisons = []
         readback_check = CheckerResult(
-            checker_name="Local saved-transcript replay", passed=False, score=0.0,
-            issues=["Blind AI readback was not run; inspect decoded frames and semantic coverage."],
+            checker_name="Vision readback unavailable", passed=False, score=0.0,
+            issues=[(f"Blind vision readback could not finish ({readback_error}); this is a preview, not a verified export."
+                     if readback_error else
+                     "Blind AI readback was not run; inspect decoded frames and semantic coverage.")],
         )
 
     # AI Checker 4: Acoustic Sync & Natural Pacing Gate
