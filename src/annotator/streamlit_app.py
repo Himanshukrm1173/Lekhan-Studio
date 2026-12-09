@@ -404,6 +404,13 @@ def main(*, hosted: bool = False):
                     mime="video/mp4",
                     use_container_width=True,
                 )
+            st.download_button(
+                label="Download verification report (.json)",
+                data=result.report.model_dump_json(indent=2),
+                file_name=f"verification_{result.run_id}.json",
+                mime="application/json",
+                on_click="ignore",
+            )
 
         with col_stats:
             status_badge_html = '<span class="status-badge badge-pass">PASSED ALL GATES</span>' if result.report.passed_all_gates else '<span class="status-badge badge-warn">FLAGGED FOR REVIEW</span>'
@@ -435,7 +442,7 @@ def main(*, hosted: bool = False):
                     st.text(issue)
             if diagnostics.get("spoken_steps_required"):
                 st.caption(f"Spoken steps matched in plan: {diagnostics['spoken_steps_matched_in_plan']}"
-                           f"/{diagnostics['spoken_steps_required']}. See sync status for final MP4 verification.")
+                           f"/{diagnostics['spoken_steps_required']}.")
 
             # Verification Gate Badges
             rep = result.report
@@ -455,6 +462,18 @@ def main(*, hosted: bool = False):
                 """,
                 unsafe_allow_html=True,
             )
+
+            with st.expander("Verification details"):
+                for label, gate in (("Listening", rep.listening_check), ("Math Plan", rep.plan_check),
+                                    ("Vision Readback", rep.readback_check), ("Sync Alignment", rep.sync_check)):
+                    if gate.issues:
+                        st.markdown(f"**{label}**")
+                        for issue in gate.issues:
+                            st.text(issue)
+                if diagnostics.get("pacing_notes"):
+                    st.markdown("**Pacing notes**")
+                    for note in diagnostics["pacing_notes"]:
+                        st.text(note)
 
         # Detailed Inspection Tabs
         tab_math, tab_transcript, tab_plan, tab_readback, tab_layout = st.tabs(

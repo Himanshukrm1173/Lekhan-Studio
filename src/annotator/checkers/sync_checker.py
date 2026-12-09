@@ -1,4 +1,4 @@
-"""AI Checker 4: Acoustic Word-Timestamp Sync & Natural Pacing Gate."""
+"""AI Checker 4: Acoustic word-to-ink timing and advisory pacing."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ def verify_and_align_sync(
     transcript: VerifiedTranscript,
     settings: Settings,
 ) -> tuple[AnnotationPlan, ResolvedScene, CheckerResult]:
-    """Audit event onset drift vs acoustic word anchors, eliminate dead air, & smooth pauses."""
-    words_by_id = {w.id: w for w in transcript.words}
+    """Audit event timing against measured word anchors and report static narration."""
+    words_by_id = {w.id: w for w in transcript.words if w.source != "interpolated" and w.end > w.start}
     drifts_ms: list[float] = []
     issues: list[str] = []
     repairs: list[str] = []
@@ -40,7 +40,9 @@ def verify_and_align_sync(
             drifts_ms.append(drift)
             if drift > settings.max_sync_drift_ms and ev.action != "draw_diagram":
                 next_s = events[i + 1].start_time if i + 1 < len(events) else dur
-                if w_start < next_s - 0.30:
+                # A repair must preserve the order of measured events.
+                prev_s = events[i - 1].start_time if i else 0.0
+                if prev_s <= w_start < next_s - 0.30:
                     new_end = max(w_start + 0.40, min(ev.end_time, next_s - 0.04))
                     events[i] = ev.model_copy(
                         update={"start_time": round(w_start, 3), "end_time": round(new_end, 3)}
@@ -58,8 +60,7 @@ def verify_and_align_sync(
                 word_end = words_by_id.get(ev_cur.anchor_word_end_id)
                 word_start = words_by_id.get(ev_cur.anchor_word_start_id)
                 if (ev_cur.action in {"write_math", "write_text", "side_note", "strikethrough"}
-                        and word_start is not None and word_end is not None
-                        and word_start.source != "interpolated" and word_end.source != "interpolated"):
+                        and word_start is not None and word_end is not None):
                     # Pauses may smooth unanchored animation, but must not make
                     # measured writing miss its separate encoded ink check.
                     extended = min(extended, max(word_end.end, word_start.start + 0.25))
@@ -78,8 +79,8 @@ def verify_and_align_sync(
     if len(transcript.words) >= 5 and non_diag_count > 0 and anchor_ratio < 0.80:
         issues.append(f"Only {anchored_count}/{non_diag_count} non-diagram events have acoustic word anchors.")
 
-    # Count a diagram's reveal as a visual action alongside active stylus strokes.
-    dead_air_windows = 0
+    # Narration can refer to completed ink. Spoken-step coverage is audited separately.
+    pacing_notes = []
     for seg in transcript.segments:
         if (seg.end - seg.start) >= 2.5:
             has_stroke = any(
@@ -88,8 +89,7 @@ def verify_and_align_sync(
             )
             has_diagram_reveal = any(seg.start - 0.25 <= d.start_time <= seg.end + 0.25 for d in scene.diagrams)
             if not has_stroke and not has_diagram_reveal:
-                dead_air_windows += 1
-                issues.append(f"Dead air ({seg.start:.1f}-{seg.end:.1f}s): audio plays with no active stylus strokes.")
+                pacing_notes.append(f"{seg.start:.1f}–{seg.end:.1f}s of narration without new ink or a diagram reveal.")
 
     pen_anchor = (0.25 * max(0.0, 1.0 - anchor_ratio)) if len(transcript.words) >= 5 else 0.0
     sync_score = max(0.0, min(1.0, 1.0 - (mean_drift / 1000.0) - (0.06 * len(issues)) - pen_anchor))
@@ -109,7 +109,8 @@ def verify_and_align_sync(
             "anchor_coverage_ratio": round(anchor_ratio, 3),
             "mean_drift_ms": round(mean_drift, 1),
             "max_drift_ms": round(max_drift, 1),
-            "dead_air_windows": dead_air_windows,
+            "dead_air_windows": len(pacing_notes),
+            "pacing_notes": pacing_notes,
         },
     )
     return updated_plan, scene, checker_result

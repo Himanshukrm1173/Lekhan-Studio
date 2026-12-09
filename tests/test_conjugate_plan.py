@@ -1,3 +1,8 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+
 from annotator.checkers.spoken_steps import SpokenChecklist, SpokenStep, audit_spoken_steps, checklist_windows
 from annotator.conjugate_plan import plan_conjugate_quadratic, solve_conjugate_quadratic, with_measured_cancellations
 from annotator.ink.solver import resolve_scene_layout
@@ -15,7 +20,7 @@ def _fixture():
     narration = (
         "4 minus 3i conjugate 4 plus 3i sum alpha plus beta 4 plus 3i plus 4 minus 3i "
         "3i से 3i cancel alpha plus beta 8 product alpha into beta 4 minus 3i into 4 plus 3i "
-        "4 ka square minus 3i ka whole square 16 minus 9 into i square minus 1 "
+        "4 ka square minus 3i ka whole square 16 minus 9 into i square i square is minus 1 "
         "16 plus 1 equal to 17 x square minus 8x plus 17 equal to 0"
     )
     words = [WordToken(id=i, text=text, start=i*.40, end=(i+1)*.40, source="sarvam")
@@ -51,6 +56,9 @@ def test_conjugate_plan_matches_separate_terms_without_certifying_wrong_audio():
     assert missing == [4]
     assert len(matches) == 4
     assert events["conjugate_answer"].was_autocorrected
+    assert events["conjugate_product_value"].latex == r"\text{Correction: }16+9=25"
+    assert events["conjugate_unit_identity"].spoken_quote == "i square"
+    assert events["conjugate_unit_squared"].placement_hint == "inline_right"
     assert events["conjugate_cancel_first"].from_event_id == "conjugate_imag_first"
     assert events["conjugate_cancel_second"].from_event_id == "conjugate_imag_second"
     scene = resolve_scene_layout(layout, plan)
@@ -97,3 +105,36 @@ def test_measured_cancellation_survives_a_bad_checklist_quote():
     missing, matched, _ = audit_spoken_steps(plan, windows, 0.22)
     assert not missing
     assert [ids[0] for ids in matched.values()] == ["conjugate_cancel_first", "conjugate_cancel_second"]
+
+
+@pytest.mark.parametrize("defect", ["", "100%: the boxed equation is clipped"])
+def test_readback_scores_the_corrected_board_and_still_rejects_visible_defects(tmp_path, monkeypatch, defect):
+    from annotator.checkers import readback_checker
+    from annotator.config import Settings
+
+    layout, transcript = _fixture()
+    brain = solve_conjugate_quadratic(layout)
+    plan = plan_conjugate_quadratic(layout, transcript)
+
+    def vision_response(client, model, *, contents, config):
+        prompt = contents[-1]
+        assert len(contents) == 5
+        assert brain.final_answer_latex in prompt
+        assert "plus 17 equal to 0" not in prompt
+        assert "correction label" in prompt
+        return SimpleNamespace(text=json.dumps({
+            "readback_score": 1,
+            "per_snapshot_readback": ["roots", "sum", "product", brain.final_answer_latex],
+            "visual_defects": [defect] if defect else [],
+        }))
+
+    monkeypatch.setattr(readback_checker, "make_genai_client", lambda _: None)
+    monkeypatch.setattr(readback_checker, "render_snapshot", lambda *args: None)
+    monkeypatch.setattr(readback_checker, "_image_part", lambda path: path)
+    monkeypatch.setattr(readback_checker, "generate_with_fallback", vision_response)
+    _, _, result, _ = readback_checker.verify_stylus_readback(
+        tmp_path / "slide.png", None, layout, transcript, brain, plan, tmp_path,
+        Settings(_env_file=None, max_checker_retries=1),
+    )
+    assert result.passed is (not defect)
+    assert result.issues == ([defect] if defect else [])

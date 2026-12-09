@@ -421,20 +421,25 @@ def finish_annotation_export(
         )
 
     # AI Checker 4: Acoustic Sync & Natural Pacing Gate
-    notify("checker4", 82.0, "Auditing acoustic word-to-stroke sync & pause pacing (AI Checker 4)...")
+    notify("checker4", 82.0, "Auditing acoustic word-to-ink sync (AI Checker 4)...")
     plan, scene, sync_check = verify_and_align_sync(plan, scene, transcript, settings)
     visible_issues = audit_visible_ink(plan, scene, settings.max_sync_drift_ms)
-    timing_evidence = audit_plan_evidence(plan, brain, transcript, strict_coverage=not used_deterministic_plan)
-    timing_evidence += audit_relocated_terms(plan)
+    plan_issues = audit_plan_evidence(plan, brain, transcript, strict_coverage=not used_deterministic_plan)
+    plan_issues += audit_relocated_terms(plan)
     if captain_plan is not None:
-        timing_evidence += audit_captain_selection(plan)
+        plan_issues += audit_captain_selection(plan)
     _, matched_steps, step_issues = audit_spoken_steps(plan, windows, tolerance)
     spoken_issues = list(dict.fromkeys([*checklist_issues, *step_issues]))
-    timing_evidence += spoken_issues
-    if visible_issues or timing_evidence:
+    plan_issues += spoken_issues
+    if plan_issues:
+        plan_check = plan_check.model_copy(update={
+            "passed": False, "score": min(plan_check.score, 0.89),
+            "issues": list(dict.fromkeys([*plan_check.issues, *plan_issues])),
+        })
+    if visible_issues:
         sync_check = sync_check.model_copy(update={
             "passed": False, "score": min(sync_check.score, 0.89),
-            "issues": [*sync_check.issues, *visible_issues, *timing_evidence],
+            "issues": [*sync_check.issues, *visible_issues],
         })
     (run_dir / "annotation_plan.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8")
     if brain.subject == "math" and not _has_written_solution(plan):

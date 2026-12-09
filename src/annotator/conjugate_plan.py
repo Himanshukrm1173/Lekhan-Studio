@@ -163,11 +163,19 @@ def plan_conjugate_quadratic(layout: SlideLayout, transcript: VerifiedTranscript
     event("product_terms", f"=({a}{b:+}i)({a}{-b:+}i)", inline=True)
     event("difference_squares", f"{a}^2-({size}i)^2")
     event("expand", f"{a*a}-{b*b}i^2")
-    event("unit_squared", "-1")
+    first_unit = spans["expand"][1] + 1
+    last_unit = spans["unit_squared"][0]
+    unit_cues = [i for i in range(first_unit, last_unit - 1)
+                 if tokens[i:i+2] == ["i", "square"]]
+    if unit_cues:
+        cue = unit_cues[-1]
+        event("unit_identity", "i^2=", (cue, cue + 1))
+    event("unit_squared", "-1", inline=bool(unit_cues))
     product = a*a + b*b
     note = f"The teacher says {results['spoken_product']}; the product is {a*a}+{b*b}={product}."
-    event("product_value", f"{a*a}+{b*b}={product}",
-          correction=note if results["spoken_product"] != str(product) else "")
+    product_differs = results["spoken_product"] != str(product)
+    label = r"\text{Correction: }" if product_differs else ""
+    event("product_value", f"{label}{a*a}+{b*b}={product}", correction=note if product_differs else "")
     event("answer", rf"\boxed{{x^2-{2*a}x+{product}=0}}",
           correction=f"The spoken constant is {results['spoken_constant']}; the verified constant is {product}."
           if results["spoken_constant"] != str(product) else "")

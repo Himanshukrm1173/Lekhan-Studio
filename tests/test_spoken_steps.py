@@ -150,6 +150,8 @@ def test_pipeline_does_not_report_success_when_only_final_answer_is_drawn(tmp_pa
             master_wav=tmp_path/"sound.wav",duration_sec=8,layout=layout,layout_debug=tmp_path/"layout.png",
             brain=brief,transcript=transcript,listening_check=gate,settings=Settings(_env_file=None),notify=None)
         assert out.report.passed_all_gates is passed
+        assert out.report.plan_check.passed is passed
+        assert out.report.sync_check.passed
         assert bool(out.report.timing_diagnostics["spoken_step_issues"]) is not passed
 
     def unavailable(**kwargs):

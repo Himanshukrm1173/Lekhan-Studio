@@ -312,7 +312,7 @@ def test_energy_word_subdivision_and_inline_baseline_and_gates(tmp_path: Path, s
     b1 = scene.event_boxes["t_1"]
     assert abs(b0.y2 - b1.y2) < 12.0 and b1.x1 > b0.x2
 
-    # Test clause coverage & dead-air gates catch skipped steps
+    # Clause coverage catches skipped steps. Sync reports static narration separately.
     tr = VerifiedTranscript(
         full_text="expand and simplify",
         duration_sec=40.0,
@@ -332,7 +332,8 @@ def test_energy_word_subdivision_and_inline_baseline_and_gates(tmp_path: Path, s
 
     _, _, sync_res = verify_and_align_sync(plan, scene, tr, get_settings())
     assert sync_res.details["dead_air_windows"] == 1
-    assert not sync_res.passed
+    assert sync_res.details["pacing_notes"]
+    assert sync_res.passed
 
 
 def test_1_to_1_clause_coverage_and_anti_lumping(sample_media: tuple[Path, Path]) -> None:

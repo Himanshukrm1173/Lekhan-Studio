@@ -64,7 +64,7 @@ def audit_plan_evidence(plan, brain, transcript, *, strict_coverage=True):
         if _fraction_was_written_as_decimal(e.spoken_quote, e.latex or e.text):
             issues.append(f"{e.id}: a spoken fraction was written as a decimal.")
         if e.was_autocorrected:
-            issues.append(f"{e.id}: silently changes spoken math; preserve narration and flag the discrepancy separately.")
+            issues.append(f"{e.id}: written math differs from the narration and requires review.")
         a,b=by_id.get(e.anchor_word_start_id),by_id.get(e.anchor_word_end_id)
         if not a or not b or b.start < a.start:
             issues.append(f"{e.id}: no reliable spoken timing evidence.")

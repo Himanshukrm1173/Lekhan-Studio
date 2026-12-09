@@ -52,6 +52,26 @@ def _image_part(p: Path) -> types.Part:
         return types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
 
 
+def _readback_prompt(brain: BrainSolution) -> str:
+    return f"""Audit the visible stylus ink in four chronological snapshots at 25%, 50%, 75%, and 100%.
+The snapshots are cumulative. A partially written expression in an earlier snapshot is expected.
+
+INDEPENDENT STEM SOLUTION
+- Final answer: {brain.final_answer_text} ({brain.final_answer_latex})
+- Correct option, if any: {brain.correct_option}
+- Sign pitfalls: {brain.sign_pitfalls}
+
+1. In per_snapshot_readback transcribe the equations, signs, and diagram labels you can actually see.
+   Distinguish rendered ink from the original slide. Use the reference solution only after reading the images.
+2. Report overlap, clipping, illegible notation, or ink obscuring the question as visual_defects.
+   A short strike intentionally crossing a cancelled term is valid mathematical notation.
+3. Report incorrect visible math, a wrong option, or a missing final answer as math_or_sign_mismatches.
+   Judge a legible correction by its visible mathematics. A correction label is valid annotation.
+4. Give a score of at least 0.95 only when the finished board is readable and mathematically correct.
+   Localize defects to the snapshot and visible region. Recommend rescale_down for spatial defects,
+   replan_steps for incorrect or missing content, or pass when there are no defects."""
+
+
 def verify_stylus_readback(
     image_path: Path,
     layout_debug_path: Optional[Path],
@@ -62,7 +82,7 @@ def verify_stylus_readback(
     work_dir: Path,
     settings: Settings,
 ) -> tuple[AnnotationPlan, ResolvedScene, CheckerResult, list[ReadbackComparison]]:
-    """Render snapshots and run AI Checker 3 (Blind Vision Readback vs Audio & Brain, max 3x)."""
+    """Read rendered snapshots against the independent solution."""
     client = make_genai_client(settings.gemini_api_key)
     dur = max(1.0, plan.total_duration)
     fracs = [0.25, 0.50, 0.75, 1.0]
@@ -88,34 +108,7 @@ def verify_stylus_readback(
             snap_paths.append(sp)
             snap_times.append(t_sec)
 
-        # IMPORTANT: Do NOT give the Blind Readback Checker the Planner JSON!
-        # It must inspect ONLY the rendered stylus pixels & compare against the verified transcript + ground truth!
-        prompt = f"""You are AI Checker 3 (Blind Stylus Vision Readback Auditor).
-You are looking at 4 progressive snapshots (at 25%, 50%, 75%, and 100% of the video) showing what the stylus ACTUALLY drew onto the slide.
-You are NOT given the planner JSON — read strictly from the rendered handwritten ink, underlines, diagrams, boxes, and checkmarks!
-
-VERIFIED AUDIO TRANSCRIPT SUMMARY:
-{transcript.full_text}
-
-INDEPENDENT STEM GROUND TRUTH:
-- Answer: {brain.final_answer_text} ({brain.final_answer_latex})
-- Option: {brain.correct_option}
-- Sign Pitfalls: {brain.sign_pitfalls}
-
-DETERMINISTIC SPATIAL WARNINGS:
-{scene.layout_warnings or "None"}
-
-TASK:
-1. In `per_snapshot_readback`, read back aloud what is visibly written/drawn by the stylus in each of the 4 images (equations, numbers, + / - signs, diagrams/axes/points/labels, underlines, checkmarks).
-2. Check for `visual_defects`: overlapping equations, unreadable superscripts/radicals, clipped edges, text colliding with the question text or PW logo, or messy diagram labels.
-3. Check for `math_or_sign_mismatches`: any discrepancy between what the stylus visibly wrote vs. what was spoken & mathematically true (e.g. missing minus sign, wrong digit, missing proactive diagram, wrong checked option).
-4. Score `readback_score` (0.0 to 1.0): only >= 0.95 if handwriting + diagrams are crisp, legible, overlap-free, and faithfully capture the spoken + verified solution!
-5. Set `recommended_action`:
-   - `pass` if `readback_score >= 0.95`
-   - `rescale_down` if content is legible & mathematically right, just cramped/overlapping/clipping
-   - `replan_steps` if equations/diagrams/signs themselves are wrong or missing."""
-
-        contents: list = [_image_part(p) for p in snap_paths] + [prompt]
+        contents: list = [_image_part(p) for p in snap_paths] + [_readback_prompt(brain)]
         resp = generate_with_fallback(
             client,
             settings.gemini_flash_model,

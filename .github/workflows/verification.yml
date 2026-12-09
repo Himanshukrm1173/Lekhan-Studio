@@ -1,0 +1,25 @@
+name: Verification regressions
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install rendering dependencies
+        run: |
+          sudo apt-get update
+          xargs sudo apt-get install -y < packages.txt
+      - name: Install locked Python dependencies
+        run: |
+          python -m pip install uv
+          uv sync --locked --extra dev
+      - name: Run regression suite
+        run: uv run --no-sync pytest -q
