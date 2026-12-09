@@ -455,6 +455,7 @@ STRICT 1-TO-1 CHOREOGRAPHY RULES:
         client,
         settings.gemini_pro_model if repair_feedback else settings.gemini_flash_model,
         contents=contents,
+        fallback_models=(settings.gemini_flash_model if repair_feedback else settings.gemini_pro_model,),
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
             response_schema=AnnotationPlan,

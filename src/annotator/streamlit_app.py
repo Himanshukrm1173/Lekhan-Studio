@@ -423,6 +423,9 @@ def main(*, hosted: bool = False):
 
             diagnostics = result.report.timing_diagnostics
             spoken_issues = diagnostics.get("spoken_step_issues", [])
+            plan_provider_issue = result.report.plan_check.details.get("provider_unavailable")
+            if plan_provider_issue:
+                st.warning(plan_provider_issue)
             if result.report.readback_check.checker_name == "Vision readback unavailable":
                 for issue in result.report.readback_check.issues:
                     st.text(issue)

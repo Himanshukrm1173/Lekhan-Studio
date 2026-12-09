@@ -111,6 +111,29 @@ A clean checklist does not mean the math is correct, only that it was spoken.
         return SpokenChecklist(steps=[], uncertainties=["The independent spoken-step checklist was unavailable."])
 
 
+def preview_from_spoken_steps(windows, transcript: VerifiedTranscript) -> AnnotationPlan:
+    """Use validated, timed speech for a preview when no plan provider is available."""
+    events = []
+    for step, start, end in sorted(windows, key=lambda entry: (entry[1], entry[2])):
+        # A strike needs a corresponding located piece of ink, which this preview cannot infer.
+        if step.kind == "strike":
+            continue
+        is_math = step.kind == "math"
+        events.append(AnnotationEvent(
+            id=f"spoken_preview_{len(events)}",
+            action="write_math" if is_math else "write_text",
+            start_time=start,
+            end_time=end,
+            anchor_word_start_id=step.first_word_id,
+            anchor_word_end_id=step.last_word_id,
+            spoken_quote=step.quote,
+            latex=step.visible if is_math else "",
+            text="" if is_math else step.visible,
+            expected_readback=step.visible,
+        ))
+    return AnnotationPlan(total_duration=transcript.duration_sec, events=events)
+
+
 def checklist_windows(checklist, transcript):
     """Validate quotes and refuse checklists that leave recognized math clauses unmapped."""
     words = _measured(transcript)

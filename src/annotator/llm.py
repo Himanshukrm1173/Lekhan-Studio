@@ -61,6 +61,17 @@ class IncompleteModelResponse(ValueError):
     """The provider returned a response that cannot be used by the next stage."""
 
 
+def is_retryable_provider_error(exc: Exception) -> bool:
+    if isinstance(exc, httpx.TransportError):
+        return True
+    if not isinstance(exc, (errors.ClientError, errors.ServerError)):
+        return False
+    code = getattr(exc, "code", None)
+    if code is not None:
+        return code in (404, 429, 500, 502, 503, 504)
+    return any(status in str(exc) for status in ("UNAVAILABLE", "NOT_FOUND", "DEADLINE_EXCEEDED"))
+
+
 def _nvidia_generate(
     api_key: str, contents: Any, config: types.GenerateContentConfig,
     response_validator: Callable[[str], None] | None = None,
@@ -189,12 +200,8 @@ def generate_with_fallback(
             except IncompleteModelResponse as exc:
                 last_exc = exc
                 continue
-            except (errors.ClientError, errors.ServerError) as exc:
-                code = getattr(exc, "code", None)
-                msg = str(exc)
-                if code in (404, 429, 500, 503, 504) or any(
-                    k in msg for k in ("404", "503", "504", "UNAVAILABLE", "NOT_FOUND", "DEADLINE_EXCEEDED")
-                ):
+            except (errors.ClientError, errors.ServerError, httpx.TransportError) as exc:
+                if is_retryable_provider_error(exc):
                     last_exc = exc
                     continue
                 raise

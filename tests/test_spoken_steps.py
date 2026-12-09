@@ -164,3 +164,55 @@ def test_pipeline_does_not_report_success_when_only_final_answer_is_drawn(tmp_pa
     assert not out.report.passed_all_gates
     assert not out.report.readback_check.passed
     assert "preview, not a verified export" in out.report.readback_check.issues[0]
+
+    from google.genai.errors import ServerError
+
+    def planner_unavailable(**kwargs):
+        raise ServerError(503, {"error": {"message": "Unavailable"}})
+
+    monkeypatch.setattr(pipeline, "plan_and_verify", planner_unavailable)
+    out = pipeline.finish_annotation_export(
+        run_dir=tmp_path, final_mp4=tmp_path/"speech-preview.mp4", local_img=tmp_path/"slide.png",
+        master_wav=tmp_path/"sound.wav", duration_sec=8, layout=layout, layout_debug=tmp_path/"layout.png",
+        brain=brief, transcript=transcript, listening_check=gate, settings=Settings(_env_file=None), notify=None,
+    )
+    assert out.output_mp4.is_file()
+    assert out.plan.events[0].latex == "x^2-x-2"
+    assert not out.report.plan_check.passed
+    assert not out.report.passed_all_gates
+
+
+def test_checker2_retains_its_candidate_on_provider_failure(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from google.genai.errors import ServerError
+
+    from annotator.checkers import plan_checker
+    from annotator.config import Settings
+    from annotator.schema import BBox, SlideLayout
+
+    transcript, _, window = _case("expand x squared minus x minus two", "x^2-x-2")
+    plan = _plan(_ink("working", "x^2-x-2", window))
+    brief = BrainSolution(problem_summary="Expand", final_answer_text="", final_answer_latex="")
+    box = BBox(x1=0, y1=0, x2=100, y2=100)
+    layout = SlideLayout(width=100, height=100, work_zone=box, diagram_zone=box)
+
+    def provider_unavailable(*args, **kwargs):
+        raise ServerError(503, {"error": {"message": "Unavailable"}})
+
+    for failed_call in ("audit", "repair"):
+        monkeypatch.setattr(
+            plan_checker, "generate_annotation_plan",
+            lambda **kw: provider_unavailable() if kw["repair_feedback"] else plan,
+        )
+        monkeypatch.setattr(
+            plan_checker, "generate_with_fallback",
+            provider_unavailable if failed_call == "audit" else
+            lambda *a, **kw: SimpleNamespace(text='{"plan_score":0.8,"passed":false,"repair_instructions":"Review working"}'),
+        )
+        kept, report = plan_checker.plan_and_verify(
+            tmp_path/"slide.png", None, layout, transcript, brief, Settings(_env_file=None),
+        )
+        assert kept == plan
+        assert not report.passed
+        assert report.details["provider_unavailable"]

@@ -5,7 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Optional
 
-from google import genai
+import httpx
+from google.genai import errors
 from google.genai import types
 from pydantic import BaseModel, Field
 
@@ -13,7 +14,7 @@ from annotator.brain import _safe_sympy_parse, latex_to_sympy_candidate
 from annotator.checkers.coverage import MATH_INTENTS, covers_written_clause
 from annotator.checkers.evidence import audit_plan_evidence
 from annotator.config import Settings
-from annotator.llm import generate_with_fallback, make_genai_client
+from annotator.llm import generate_with_fallback, is_retryable_provider_error, make_genai_client
 from annotator.planner import generate_annotation_plan
 from annotator.schema import (
     AnnotationPlan,
@@ -151,6 +152,7 @@ def plan_and_verify(
     repairs_applied: list[str] = []
     repair_feedback: Optional[str] = None
     attempts_used = 0
+    unavailable = ""
 
     seg_dump = "\n".join(
         f"- Seg {s.id} [{s.start:.2f}-{s.end:.2f}s]: {s.text}" for s in transcript.segments
@@ -158,15 +160,21 @@ def plan_and_verify(
 
     for attempt in range(1, settings.max_checker_retries + 1):
         attempts_used = attempt
-        candidate = generate_annotation_plan(
-            image_path=image_path,
-            layout_debug_path=layout_debug_path,
-            layout=layout,
-            transcript=transcript,
-            brain=brain,
-            settings=settings,
-            repair_feedback=repair_feedback,
-        )
+        try:
+            candidate = generate_annotation_plan(
+                image_path=image_path,
+                layout_debug_path=layout_debug_path,
+                layout=layout,
+                transcript=transcript,
+                brain=brain,
+                settings=settings,
+                repair_feedback=repair_feedback,
+            )
+        except (errors.ClientError, errors.ServerError, httpx.TransportError) as exc:
+            if best_plan is None or not is_retryable_provider_error(exc):
+                raise
+            unavailable = "The planning provider could not finish the repair. The earlier plan was kept."
+            break
 
         det_issues, det_stats = _deterministic_plan_audit(
             candidate, layout, brain, transcript, settings.enable_proactive_diagrams
@@ -204,16 +212,25 @@ Audit rigorously:
 4. IMPORTANT: Events with `is_proactive_diagram=True` (or `draw_diagram` matching the Brain's `proactive_diagram`) are INTENTIONAL unspoken visual diagrams — NEVER penalize or ask to remove a proactive `draw_diagram` event just because the audio did not explicitly ask to draw it!
 5. Score `plan_score` (0.0 to 1.0): only >= 0.95 if deterministic issues are empty AND coverage/math/timing are crisp."""
 
-        resp = generate_with_fallback(
-            client,
-            settings.gemini_flash_model,
-            contents=[audit_prompt],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=_PlanAuditOut,
-                temperature=0.0,
-            ),
-        )
+        try:
+            resp = generate_with_fallback(
+                client,
+                settings.gemini_flash_model,
+                contents=[audit_prompt],
+                fallback_models=(settings.gemini_pro_model,),
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=_PlanAuditOut,
+                    temperature=0.0,
+                ),
+            )
+        except (errors.ClientError, errors.ServerError, httpx.TransportError) as exc:
+            if not is_retryable_provider_error(exc):
+                raise
+            if best_plan is None:
+                best_plan, best_score, best_issues, best_stats = candidate, 0.0, det_issues, det_stats
+            unavailable = "The independent plan audit was unavailable. The available plan was kept."
+            break
         audit = _PlanAuditOut.model_validate_json(resp.text)
 
         # Penalize score strictly if deterministic SymPy or missing-target checks failed
@@ -242,6 +259,9 @@ Audit rigorously:
             repairs_applied.append(f"Attempt {attempt} (score={score:.2f}) -> repairing: {repair_feedback[:220]}")
 
     assert best_plan is not None
+    if unavailable:
+        best_issues = [*best_issues, unavailable]
+        best_stats = {**best_stats, "provider_unavailable": unavailable}
     checker_result = CheckerResult(
         checker_name="AI Checker 2 — SymPy Math, Sign & Plan Coverage Gate",
         attempt=attempts_used,

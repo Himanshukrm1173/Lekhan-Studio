@@ -9,6 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+import httpx
+from google.genai import errors
+
 from annotator.algebra_plan import audit_relocated_terms, plan_linear_cancellation, solve_linear_binomial
 from annotator.asr import extract_acoustic_ear, normalize_audio
 from annotator.brain import _solve_ocr_point_distance, solve_slide_independently
@@ -18,15 +21,17 @@ from annotator.checkers.evidence import audit_plan_evidence, audit_visible_ink
 from annotator.checkers.listening_checker import listen_and_verify
 from annotator.checkers.plan_checker import plan_and_verify
 from annotator.checkers.spoken_steps import (
-    SpokenChecklist, audit_spoken_steps, build_spoken_checklist, checklist_windows, merge_spoken_repairs,
+    SpokenChecklist, audit_spoken_steps, build_spoken_checklist, checklist_windows,
+    merge_spoken_repairs, preview_from_spoken_steps,
 )
-from annotator.planner import generate_annotation_plan
 from annotator.checkers.readback_checker import verify_stylus_readback
 from annotator.checkers.sync_checker import verify_and_align_sync
 from annotator.config import Settings
 from annotator.ink.solver import resolve_scene_layout
 from annotator.gap_plan import plan_sign_gaps
 from annotator.layout import analyze_slide_layout, render_layout_debug
+from annotator.llm import is_retryable_provider_error
+from annotator.planner import generate_annotation_plan
 from annotator.renderer import render_video_mp4
 from annotator.schema import (
     AnnotationEvent,
@@ -312,14 +317,27 @@ def finish_annotation_export(
     if plan is None:
         if not run_blind_readback:
             raise RuntimeError("No supported word-anchored plan for this replay; export needs review.")
-        plan, plan_check = plan_and_verify(
-            image_path=local_img,
-            layout_debug_path=layout_debug,
-            layout=layout,
-            transcript=transcript,
-            brain=brain,
-            settings=settings,
-        )
+        try:
+            plan, plan_check = plan_and_verify(
+                image_path=local_img,
+                layout_debug_path=layout_debug,
+                layout=layout,
+                transcript=transcript,
+                brain=brain,
+                settings=settings,
+            )
+        except (errors.ClientError, errors.ServerError, httpx.TransportError) as exc:
+            if not is_retryable_provider_error(exc):
+                raise
+            plan = preview_from_spoken_steps(windows, transcript)
+            if not _has_written_solution(plan):
+                raise
+            unavailable = "The planning provider was unavailable. Only independently matched speech was used."
+            plan_check = CheckerResult(
+                checker_name="Planning provider unavailable", score=0.0, passed=False,
+                issues=[unavailable],
+                details={"provider_unavailable": unavailable},
+            )
     else:
         plan_check = CheckerResult(
             checker_name="Deterministic math and narration anchor check", score=1.0, passed=True,
@@ -349,7 +367,8 @@ def finish_annotation_export(
         })
 
     missing, _, issues = audit_spoken_steps(plan, windows, tolerance)
-    if missing and not checklist_issues and run_blind_readback:
+    if (missing and not checklist_issues and run_blind_readback
+            and not plan_check.details.get("provider_unavailable")):
         try:
             proposed = generate_annotation_plan(
                 image_path=local_img, layout_debug_path=layout_debug, layout=layout,
