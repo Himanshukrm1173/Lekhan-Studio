@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sys
 import tempfile
+import traceback
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -22,6 +24,21 @@ import streamlit as st
 from annotator.config import get_settings
 from annotator.pipeline import IncompleteLessonError, PipelineResult, run_pipeline
 from annotator.schema import VerificationReport
+
+LOG = logging.getLogger(__name__)
+
+
+def hosted_failure_detail(exc: Exception) -> str:
+    """Identify the failing code path without disclosing provider responses or uploads."""
+    detail = type(exc).__name__
+    status = getattr(exc, "code", None)
+    if isinstance(status, int) and 400 <= status <= 599:
+        detail += f" HTTP {status}"
+    for frame in reversed(traceback.extract_tb(exc.__traceback__)):
+        path = Path(frame.filename)
+        if "annotator" in path.parts and path.name != "streamlit_app.py":
+            return f"{detail} ({path.stem}.{frame.name})"
+    return detail
 
 
 def get_available_sample_run(runs_dir: Path = Path("runs")) -> Optional[dict]:
@@ -318,8 +335,11 @@ def main(*, hosted: bool = False):
         # Progress UI
         progress_bar = st.progress(0, text="Initializing Pipeline...")
         status_box = st.status("🎬 Executing Annotation Pipeline...", expanded=True)
+        last_stage = "initialization"
 
         def on_progress(stage: str, pct: float, msg: str):
+            nonlocal last_stage
+            last_stage = stage
             progress_bar.progress(int(pct), text=f"[{stage.upper()}] {msg}")
             status_box.write(f"• **{stage.capitalize()}** ({int(pct)}%): {msg}")
 
@@ -354,9 +374,13 @@ def main(*, hosted: bool = False):
             for issue in exc.issues[:20]:
                 st.text(issue)
         except Exception as exc:
+            st.session_state["pipeline_result"] = None
             if hosted:
+                detail = hosted_failure_detail(exc)
+                LOG.error("Run web_%s failed in %s: %s", rid, last_stage, detail)
                 status_box.update(label="Video generation failed", state="error")
-                st.error("The video could not be generated. Check the inputs or ask the app owner to review the setup.")
+                st.error(f"The video could not be generated during {last_stage}.")
+                st.caption(f"Run ID: web_{rid} · Diagnostic: {detail}")
             else:
                 status_box.update(label=f"❌ Pipeline Failed: {exc}", state="error")
                 st.error(f"Error during video generation: {exc}")
