@@ -77,7 +77,32 @@ def _notation(s):
 
 
 def _math_tokens(s):
-    return tuple(re.findall(r"\d+(?:\.\d+)?|\\[a-z]+|[a-z]|[^a-z0-9\s]", _notation(s)))
+    text = _notation(s)
+    for name, glyph in (("alpha", "α"), ("beta", "β"), ("gamma", "γ"), ("theta", "θ"), ("pi", "π")):
+        text = re.sub(r"\\" + name + r"(?![a-z])", glyph, text)
+    return tuple(re.findall(r"\d+(?:\.\d+)?|\\[a-z]+|[a-z]|[^a-z0-9\s]", text))
+
+
+def _same_written_math(written, expected):
+    got, want = _math_tokens(written), _math_tokens(expected)
+    if got == want:
+        return bool(want)
+    if not want or "=" in want:
+        return False
+    if got[:1] == ("=",):
+        return got[1:] == want
+    # A named value (such as x_2=3+2i) also shows its exact right-hand side.
+    return (got.count("=") == 1 and
+            bool(re.fullmatch(r"(?:[a-zα-ω]|\\[a-z]+)(?:_\d+)?", _notation(written).split("=")[0]))
+            and got[got.index("=") + 1:] == want)
+
+
+def _same_struck_term(written, expected):
+    got, want = _math_tokens(written), _math_tokens(expected)
+    if got == want:
+        return bool(want)
+    # A teacher can call both signed terms "2i" while cancelling them against each other.
+    return bool(want) and want[0] not in {"+", "-"} and got[:1] in {("+",), ("-",)} and got[1:] == want
 
 
 def _measured(transcript):
@@ -146,14 +171,26 @@ def checklist_windows(checklist, transcript):
         if a is None or b is None or not (a <= b < a + 38):
             issues.append(f"{step.label}: missing reliable word timestamps.")
             continue
+        quote = _quote(step.quote)
+        def matches(i, j):
+            return (words[j].end - words[i].start <= 15
+                    and _quote(" ".join(w.text for w in words[i:j+1])) == quote)
+
+        if quote and not matches(a, b):
+            # Recover an exact unique quote when the model got its boundary word IDs slightly wrong.
+            nearby = [(i, j) for i in range(max(0, a-2), min(len(words), a+3))
+                      for j in range(max(i, b-2), min(len(words), b+3))
+                      if j-i < 38 and i <= b and j >= a and matches(i, j)]
+            if len(nearby) == 1:
+                a, b = nearby[0]
         start, end = words[a].start, words[b].end
-        raw = " ".join(w.text for w in words[a:b+1])
-        if end - start > 15 or not _quote(raw) or _quote(raw) != _quote(step.quote):
+        if not quote or not matches(a, b):
             issues.append(f"{step.label} at {start:.2f}s: checklist quote does not match the measured words.")
             continue
         key = (a, b, step.kind, _notation(step.visible), step.occurrences)
         if key not in seen:
-            windows.append((step, start, end))
+            window_step = step.model_copy(update={"first_word_id": words[a].id, "last_word_id": words[b].id})
+            windows.append((window_step, start, end))
             seen.add(key)
     for segment in transcript.segments:
         if segment.intent in MATH_INTENTS and segment.text.strip() and not any(
@@ -179,7 +216,7 @@ def _matches(plan, step, start, end, tolerance, used=()):
             target = previous.get(e.from_event_id or "")
             if (e.action == "strikethrough" and target and target.action in {"write_math", "write_text"}
                     and target.end_time <= e.start_time + tolerance
-                    and _math_tokens(target.latex or target.text) == _math_tokens(step.visible)):
+                    and _same_struck_term(target.latex or target.text, step.visible)):
                 marks.setdefault(target.id, e)
         return list(marks.values())[:step.occurrences] if len(marks) >= step.occurrences else []
     if step.kind == "text":
@@ -197,9 +234,8 @@ def _matches(plan, step, start, end, tolerance, used=()):
                     continue
                 return [event]
         return []
-    needle = _math_tokens(step.visible)
     writing = [e for e in nearby if e.action in {"write_math", "write_text", "side_note"}]
-    for idx, first in enumerate(writing):
+    for idx in range(len(writing)):
         parts = ""
         group = []
         for e in writing[idx:idx+12]:
@@ -207,7 +243,7 @@ def _matches(plan, step, start, end, tolerance, used=()):
                 break
             group.append(e)
             parts += e.latex or e.text
-            if needle and _math_tokens(parts) == needle:
+            if _same_written_math(parts, step.visible):
                 return group
     return []
 
@@ -246,7 +282,7 @@ def merge_spoken_repairs(plan: AnnotationPlan, candidate: AnnotationPlan, window
         if step.kind == "strike":
             strike_targets = sorted((e for e in merged.events if e.action == "write_math"
                 and e.end_time <= start and start - e.end_time < 45
-                and _math_tokens(e.latex or e.text) == _math_tokens(step.visible)), key=lambda e: e.start_time)
+                and _same_struck_term(e.latex or e.text, step.visible)), key=lambda e: e.start_time)
             if len(strike_targets) != step.occurrences or len(events) != step.occurrences:
                 continue  # ambiguity must go to review rather than striking the wrong expression
         if not events or len(events) > 12 or any(e.was_autocorrected for e in events):

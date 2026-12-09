@@ -443,9 +443,16 @@ def resolve_scene_layout(
                     event_boxes[ev.id] = _union_bbox([s.bbox() for s in ev_strokes]) if ev_strokes else b_to
 
             elif ev.action in ("box", "strikethrough"):
-                target_b = event_boxes.get(ev.from_event_id or "") or (event_boxes.get(last_written_event_id) if last_written_event_id else None)
+                target_b = event_boxes.get(ev.from_event_id or "")
+                if ev.action == "box" and target_b is None and last_written_event_id:
+                    target_b = event_boxes.get(last_written_event_id)
+                if ev.action == "strikethrough":
+                    target = next((item for item in plan.events if item.id == ev.from_event_id), None)
+                    if (target is None or target.action not in {"write_math", "write_text"}
+                            or "=" in (target.latex or target.text)):
+                        target_b = None
                 if target_b:
-                    pad_b = target_b.padded(7.0)
+                    pad_b = target_b.padded(7.0 if ev.action == "box" else 2.0)
                     if ev.action == "box":
                         c = [(pad_b.x1, pad_b.y1), (pad_b.x2, pad_b.y1), (pad_b.x2, pad_b.y2), (pad_b.x1, pad_b.y2)]
                         for k in range(4):

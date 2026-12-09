@@ -27,6 +27,7 @@ from annotator.checkers.spoken_steps import (
 from annotator.checkers.readback_checker import verify_stylus_readback
 from annotator.checkers.sync_checker import verify_and_align_sync
 from annotator.config import Settings
+from annotator.conjugate_plan import plan_conjugate_quadratic, solve_conjugate_quadratic
 from annotator.ink.solver import resolve_scene_layout
 from annotator.gap_plan import plan_sign_gaps
 from annotator.layout import analyze_slide_layout, render_layout_debug
@@ -230,7 +231,9 @@ def run_pipeline(
     from annotator.amgm_plan import solve_amgm_bound
     from annotator.captain_plan import solve_captain_selection
     from annotator.mean_plan import solve_reflected_mean
-    supported_solution = solve_reflected_mean(layout) or solve_amgm_bound(layout, local_img) or solve_linear_binomial(layout) or solve_captain_selection(layout, local_img)
+    supported_solution = (solve_reflected_mean(layout) or solve_amgm_bound(layout, local_img)
+                          or solve_linear_binomial(layout) or solve_captain_selection(layout, local_img)
+                          or solve_conjugate_quadratic(layout))
 
     # Stage 1A Acoustic Ear + Stage 2.5 STEM Brain in parallel
     notify("brain", 22.0, "Running acoustic word ASR & independent SymPy STEM Brain in parallel...")
@@ -309,9 +312,10 @@ def finish_annotation_export(
     sign_plan = plan_sign_gaps(layout, transcript)
     amgm_plan = plan_amgm_bound(layout, transcript) if sign_plan is None else None
     captain_plan = plan_captain_selection(layout, transcript, local_img)
+    conjugate_plan = plan_conjugate_quadratic(layout, transcript)
     plan = (
         sign_plan or _plan_point_distance(layout, transcript) or plan_linear_cancellation(layout, transcript)
-        or amgm_plan or plan_reflected_mean(layout, transcript) or captain_plan
+        or amgm_plan or plan_reflected_mean(layout, transcript) or captain_plan or conjugate_plan
     )
     used_deterministic_plan = plan is not None
     if plan is None:
@@ -357,6 +361,12 @@ def finish_annotation_export(
             "issues": [*plan_check.issues, "Narration counts sign patterns; slide also permits a distinct-numbers interpretation."],
         })
 
+    if conjugate_plan is plan and any(event.was_autocorrected for event in plan.events):
+        plan_check = plan_check.model_copy(update={
+            "passed": False, "score": min(plan_check.score, 0.89),
+            "issues": [*plan_check.issues, "The verified product differs from the narration."],
+        })
+
     if amgm_plan is not None and plan is amgm_plan and any(
         e.id.endswith("_strict_introduction") for e in plan.events
     ):
@@ -367,7 +377,7 @@ def finish_annotation_export(
         })
 
     missing, _, issues = audit_spoken_steps(plan, windows, tolerance)
-    if (missing and not checklist_issues and run_blind_readback
+    if (missing and run_blind_readback and conjugate_plan is not plan
             and not plan_check.details.get("provider_unavailable")):
         try:
             proposed = generate_annotation_plan(
