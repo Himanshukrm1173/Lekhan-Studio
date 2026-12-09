@@ -5,6 +5,7 @@ from bisect import bisect_left
 import re
 import unicodedata
 
+from annotator.checkers.spoken_steps import SpokenChecklist, SpokenStep
 from annotator.schema import AnnotationEvent, AnnotationPlan, BrainSolution, BrainStep, SlideLayout, VerifiedTranscript
 
 
@@ -43,17 +44,46 @@ def solve_conjugate_quadratic(layout: SlideLayout) -> BrainSolution | None:
     )
 
 
+def _spoken_tokens(transcript: VerifiedTranscript):
+    words = sorted((w for w in transcript.words if w.source != "interpolated" and w.end > w.start),
+                   key=lambda w: (w.start, w.id))
+    clean = [(w, unicodedata.normalize("NFKC", w.text).lower().replace("−", "-").strip(" .,!?;:।")) for w in words]
+    return ([word for word, token in clean if token], [token for _, token in clean if token])
+
+
+def with_measured_cancellations(checklist: SpokenChecklist, layout: SlideLayout,
+                                transcript: VerifiedTranscript) -> SpokenChecklist:
+    """Recover the two strike cues from the measured phrase, independently of any ink."""
+    root = _root_on_slide(layout)
+    if root is None:
+        return checklist
+    term = f"{abs(root[2])}i"
+    words, tokens = _spoken_tokens(transcript)
+    cues = [i for i in range(len(tokens)-3) if tokens[i] == tokens[i+2] == term
+            and tokens[i+1] in {"se", "से"} and tokens[i+3] in {"cancel", "कैंसल"}]
+    if len(cues) != 1:
+        return checklist
+    i = cues[0]
+    first, last = words[i].id, words[i+3].id
+    kept = [step for step in checklist.steps
+            if not (step.kind == "strike"
+                    and first <= step.last_word_id and step.first_word_id <= last
+                    and re.sub(r"\s+", "", step.visible.replace("−", "-")).lstrip("+-") == term)]
+    if len(kept) > 118:
+        return checklist
+    steps = [SpokenStep(label=f"Cancel imaginary term {number}", first_word_id=w.id, last_word_id=w.id,
+                        quote=w.text, kind="strike", visible=term)
+             for number, w in enumerate((words[i], words[i+2]), 1)]
+    return checklist.model_copy(update={"steps": [*kept, *steps]})
+
+
 def plan_conjugate_quadratic(layout: SlideLayout, transcript: VerifiedTranscript) -> AnnotationPlan | None:
     """Use separately timed terms and strikes only when the actual narration supports them."""
     root = _root_on_slide(layout)
     if root is None:
         return None
     _, a, b = root
-    words = sorted((w for w in transcript.words if w.source != "interpolated" and w.end > w.start),
-                   key=lambda w: (w.start, w.id))
-    clean = [(w, unicodedata.normalize("NFKC", w.text).lower().replace("−", "-").strip(" .,!?;:।")) for w in words]
-    words = [word for word, token in clean if token]
-    tokens = [token for _, token in clean if token]
+    words, tokens = _spoken_tokens(transcript)
     speech = " ".join(tokens)
     positions = [m.start() for m in re.finditer(r"\S+", speech)]
     if len(positions) != len(words):

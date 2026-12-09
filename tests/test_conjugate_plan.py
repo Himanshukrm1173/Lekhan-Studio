@@ -1,5 +1,5 @@
 from annotator.checkers.spoken_steps import SpokenChecklist, SpokenStep, audit_spoken_steps, checklist_windows
-from annotator.conjugate_plan import plan_conjugate_quadratic, solve_conjugate_quadratic
+from annotator.conjugate_plan import plan_conjugate_quadratic, solve_conjugate_quadratic, with_measured_cancellations
 from annotator.ink.solver import resolve_scene_layout
 from annotator.schema import BBox, SlideElement, SlideLayout, VerifiedTranscript, WordToken
 
@@ -14,7 +14,7 @@ def _fixture():
     )
     narration = (
         "4 minus 3i conjugate 4 plus 3i sum alpha plus beta 4 plus 3i plus 4 minus 3i "
-        "3i se 3i cancel alpha plus beta 8 product alpha into beta 4 minus 3i into 4 plus 3i "
+        "3i से 3i cancel alpha plus beta 8 product alpha into beta 4 minus 3i into 4 plus 3i "
         "4 ka square minus 3i ka whole square 16 minus 9 into i square minus 1 "
         "16 plus 1 equal to 17 x square minus 8x plus 17 equal to 0"
     )
@@ -81,3 +81,19 @@ def test_quote_recovery_requires_the_same_words_near_the_original_anchor():
     assert windows[0][0].last_word_id == index+3
     wrong = step.model_copy(update={"quote": "4 minus 3i"})
     assert not checklist_windows(SpokenChecklist(steps=[wrong]), transcript)[0]
+
+
+def test_measured_cancellation_survives_a_bad_checklist_quote():
+    layout, transcript = _fixture()
+    cancel = next(i for i, w in enumerate(transcript.words) if w.text == "से") - 1
+    bad = SpokenStep(label="Cancel", first_word_id=cancel, last_word_id=cancel+3,
+                     quote="cancel the imaginary parts", kind="strike", visible="3i", occurrences=2)
+    romanized = bad.model_copy(update={"quote": "3i se 3i cancel"})
+    assert checklist_windows(SpokenChecklist(steps=[romanized]), transcript)[0]
+    fixed = with_measured_cancellations(SpokenChecklist(steps=[bad]), layout, transcript)
+    windows, issues = checklist_windows(fixed, transcript)
+    assert not issues and len(windows) == 2
+    plan = plan_conjugate_quadratic(layout, transcript)
+    missing, matched, _ = audit_spoken_steps(plan, windows, 0.22)
+    assert not missing
+    assert [ids[0] for ids in matched.values()] == ["conjugate_cancel_first", "conjugate_cancel_second"]

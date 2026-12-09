@@ -27,7 +27,7 @@ from annotator.checkers.spoken_steps import (
 from annotator.checkers.readback_checker import verify_stylus_readback
 from annotator.checkers.sync_checker import verify_and_align_sync
 from annotator.config import Settings
-from annotator.conjugate_plan import plan_conjugate_quadratic, solve_conjugate_quadratic
+from annotator.conjugate_plan import plan_conjugate_quadratic, solve_conjugate_quadratic, with_measured_cancellations
 from annotator.ink.solver import resolve_scene_layout
 from annotator.gap_plan import plan_sign_gaps
 from annotator.layout import analyze_slide_layout, render_layout_debug
@@ -304,6 +304,9 @@ def finish_annotation_export(
     # Independent of both the worksheet type and the plan's own event list.
     checklist = (build_spoken_checklist(transcript, settings) if run_blind_readback else
                  SpokenChecklist(steps=[], uncertainties=["This replay did not run the independent spoken-step checklist."]))
+    conjugate_plan = plan_conjugate_quadratic(layout, transcript)
+    if conjugate_plan is not None:
+        checklist = with_measured_cancellations(checklist, layout, transcript)
     windows, checklist_issues = checklist_windows(checklist, transcript)
     if brain.subject == "math" and not windows:
         checklist_issues.append("No independently verified math steps available for this lesson.")
@@ -312,7 +315,6 @@ def finish_annotation_export(
     sign_plan = plan_sign_gaps(layout, transcript)
     amgm_plan = plan_amgm_bound(layout, transcript) if sign_plan is None else None
     captain_plan = plan_captain_selection(layout, transcript, local_img)
-    conjugate_plan = plan_conjugate_quadratic(layout, transcript)
     plan = (
         sign_plan or _plan_point_distance(layout, transcript) or plan_linear_cancellation(layout, transcript)
         or amgm_plan or plan_reflected_mean(layout, transcript) or captain_plan or conjugate_plan

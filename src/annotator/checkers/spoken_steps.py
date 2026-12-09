@@ -48,7 +48,11 @@ class _WireChecklist(BaseModel):
 
 
 def _quote(s):
-    return tuple(re.findall(r"\w+|[+\-−/×÷=]", unicodedata.normalize("NFKC", s).lower()))
+    text = unicodedata.normalize("NFKC", s).lower()
+    aliases = {"का": "ka", "की": "ki", "से": "se", "तो": "to", "है": "hai", "इसका": "iska", "कैंसल": "cancel"}
+    text = re.sub(r"(?<!\S)(का|की|से|तो|है|इसका|कैंसल)(?=$|[\s,.!?;:।])",
+                  lambda match: aliases[match[0]], text)
+    return tuple(re.findall(r"\w+|[+\-−/×÷=]", text))
 
 
 def _conclusion_tokens(text):
