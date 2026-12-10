@@ -1,4 +1,5 @@
 # Lekhan Studio
+https://lekhan-studio.streamlit.app/
 
 Automated educational whiteboard annotation pipeline that converts any **static question slide image** and **teacher audio narration** (English, Hindi, Hinglish, and Indian English accents) into a synced, natural stylus-annotated **`.mp4` video**.
 
