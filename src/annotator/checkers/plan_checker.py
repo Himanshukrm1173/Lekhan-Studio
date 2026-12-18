@@ -14,7 +14,7 @@ from annotator.brain import _safe_sympy_parse, latex_to_sympy_candidate
 from annotator.checkers.coverage import MATH_INTENTS, covers_written_clause
 from annotator.checkers.evidence import audit_plan_evidence
 from annotator.config import Settings
-from annotator.llm import generate_with_fallback, is_retryable_provider_error, make_genai_client
+from annotator.llm import IncompleteModelResponse, ProviderUnavailableError, generate_with_fallback, is_retryable_provider_error, make_genai_client
 from annotator.planner import generate_annotation_plan
 from annotator.schema import (
     AnnotationPlan,
@@ -170,7 +170,7 @@ def plan_and_verify(
                 settings=settings,
                 repair_feedback=repair_feedback,
             )
-        except (errors.ClientError, errors.ServerError, httpx.TransportError) as exc:
+        except (errors.ClientError, errors.ServerError, httpx.TransportError, ProviderUnavailableError, IncompleteModelResponse) as exc:
             if best_plan is None or not is_retryable_provider_error(exc):
                 raise
             unavailable = "The planning provider could not finish the repair. The earlier plan was kept."
@@ -224,7 +224,7 @@ Audit rigorously:
                     temperature=0.0,
                 ),
             )
-        except (errors.ClientError, errors.ServerError, httpx.TransportError) as exc:
+        except (errors.ClientError, errors.ServerError, httpx.TransportError, ProviderUnavailableError, IncompleteModelResponse) as exc:
             if not is_retryable_provider_error(exc):
                 raise
             if best_plan is None:

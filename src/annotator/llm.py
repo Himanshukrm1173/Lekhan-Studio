@@ -57,12 +57,16 @@ def _nvidia_parts(contents: Any) -> list[dict]:
     return parts
 
 
+class ProviderUnavailableError(RuntimeError):
+    """A generation provider failed after fallback attempts."""
+
+
 class IncompleteModelResponse(ValueError):
     """The provider returned a response that cannot be used by the next stage."""
 
 
 def is_retryable_provider_error(exc: Exception) -> bool:
-    if isinstance(exc, httpx.TransportError):
+    if isinstance(exc, (httpx.TransportError, ProviderUnavailableError, IncompleteModelResponse)):
         return True
     if not isinstance(exc, (errors.ClientError, errors.ServerError)):
         return False
@@ -116,7 +120,7 @@ def _nvidia_generate(
                                   "in steps; never return only the final answer.")
                     LOG.warning("NVIDIA %s output limit; trying one compact response.", schema.__name__)
                     continue
-                raise RuntimeError(f"NVIDIA ran out of output space for {schema.__name__}.")
+                raise ProviderUnavailableError(f"NVIDIA ran out of output space for {schema.__name__}.")
             body = choice["message"]["content"].strip()
             if body.startswith("```") and body.endswith("```") and "\n" in body:
                 body = body.split("\n", 1)[1][:-3].strip()
@@ -125,17 +129,17 @@ def _nvidia_generate(
                 response_validator(validated.model_dump_json())
         except IncompleteModelResponse as exc:
             if attempt:
-                raise RuntimeError(f"NVIDIA {schema.__name__}: {exc}") from None
+                raise ProviderUnavailableError(f"NVIDIA {schema.__name__}: {exc}") from None
             use_thinking = False
             correction = ("\nPrior answer was incomplete. Provide an actual worked derivation "
                           "with concise intermediate steps, not just the final result.")
             continue
         except httpx.HTTPStatusError as exc:
-            raise RuntimeError(f"NVIDIA returned HTTP {exc.response.status_code} during {schema.__name__}.") from None
+            raise ProviderUnavailableError(f"NVIDIA returned HTTP {exc.response.status_code} during {schema.__name__}.") from None
         except httpx.TimeoutException:
-            raise RuntimeError(f"NVIDIA timed out during {schema.__name__}.") from None
+            raise ProviderUnavailableError(f"NVIDIA timed out during {schema.__name__}.") from None
         except httpx.RequestError:
-            raise RuntimeError(f"NVIDIA connection failed during {schema.__name__}.") from None
+            raise ProviderUnavailableError(f"NVIDIA connection failed during {schema.__name__}.") from None
         except ValidationError as exc:
             # Do not log the prompt, credentials, raw output, or validation input.
             kinds = sorted({item["type"] for item in exc.errors(include_input=False, include_context=False)})
@@ -147,7 +151,7 @@ def _nvidia_generate(
             continue
         LOG.info("Used NVIDIA fallback for %s", schema.__name__)
         return SimpleNamespace(text=validated.model_dump_json())
-    raise RuntimeError(f"NVIDIA did not return valid structured output for {schema.__name__}.") from None
+    raise ProviderUnavailableError(f"NVIDIA did not return valid structured output for {schema.__name__}.") from None
 
 
 def make_genai_client(api_key: str, timeout_ms: int = 35000) -> genai.Client | None:
@@ -192,8 +196,18 @@ def generate_with_fallback(
                     contents=contents,
                     config=config,
                 )
+                schema = config.response_schema
                 if response_validator:
                     response_validator(response.text or "")
+                elif isinstance(schema, type) and issubclass(schema, BaseModel):
+                    # A successful HTTP response may still contain a truncated
+                    # or invalid plan. Detect it while fallback is still possible.
+                    try:
+                        schema.model_validate_json(response.text or "")
+                    except ValidationError:
+                        raise IncompleteModelResponse(
+                            f"Gemini returned an invalid {schema.__name__} response."
+                        ) from None
                 LOG.info("Used Gemini model %s for %s", model_id,
                          getattr(config.response_schema, "__name__", "generation"))
                 return response

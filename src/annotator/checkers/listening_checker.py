@@ -7,14 +7,15 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
+import httpx
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from pydantic import BaseModel, Field
 
 from annotator.asr import slice_audio_window
 from annotator.checkers.coverage import assess_acoustic_coverage, transcript_for_planning
 from annotator.config import Settings
-from annotator.llm import generate_with_fallback, make_genai_client
+from annotator.llm import ProviderUnavailableError, generate_with_fallback, make_genai_client
 from annotator.schema import (
     CheckerResult,
     PauseInterval,
@@ -112,6 +113,49 @@ def listen_and_verify(
     work_dir: Path,
     settings: Settings,
 ) -> tuple[VerifiedTranscript, CheckerResult]:
+    """Retain measured speech if the independent listener or its audit is unavailable."""
+    try:
+        return _listen_with_provider(
+            master_wav, image_path, layout, acoustic_ear, duration_sec, work_dir, settings,
+        )
+    except (errors.APIError, httpx.HTTPError, ProviderUnavailableError, ValueError) as exc:
+        # Ignore estimated tokens and invalid intervals. Never invent word times or
+        # expose raw provider messages in the downloadable transcript or report.
+        measured = [
+            w for w in acoustic_ear.get("words", [])
+            if w.source in {"sarvam", "mlx_whisper"} and w.text.strip()
+            and 0 <= w.start < w.end <= duration_sec + 0.15 and w.start < duration_sec
+        ]
+        if not measured:
+            raise
+        issue = (
+            f"Independent listening was unavailable ({type(exc).__name__}). "
+            "Used measured speech only. Review the wording and timing."
+        )
+        raw = VerifiedTranscript(
+            full_text="", duration_sec=duration_sec, words=measured,
+            pauses=acoustic_ear.get("pauses", []), consensus_notes=[issue],
+        )
+        transcript, _, eligible = transcript_for_planning(raw)
+        if not transcript.segments:
+            raise
+        return transcript, CheckerResult(
+            checker_name="AI Checker 1 — Dual-Ear Listening Gate",
+            score=0.0, passed=False, issues=[issue],
+            details={"rebuilt_from_acoustic": True, "word_count": eligible,
+                     "segment_count": len(transcript.segments), "independent_audio_verified": False},
+        )
+
+
+def _listen_with_provider(
+    master_wav: Path,
+    image_path: Path,
+    layout: SlideLayout,
+    acoustic_ear: dict,
+    duration_sec: float,
+    work_dir: Path,
+    settings: Settings,
+) -> tuple[VerifiedTranscript, CheckerResult]:
     """Run Ear B (Gemini 2.5 Pro raw audio + slide OCR) and AI Checker 1 (up to 3 loops)."""
     words: list[WordToken] = acoustic_ear.get("words", [])
     pauses: list[PauseInterval] = acoustic_ear.get("pauses", [])
@@ -173,7 +217,7 @@ INSTRUCTIONS:
         if not primary_asr:
             raise
         use_audio_in_gemini = False
-        ear_notes.append(f"Gemini audio fallback to Ear A + Slide Vision grounding: {exc}")
+        ear_notes.append(f"Audio fallback to Ear A + Slide Vision grounding ({type(exc).__name__}).")
         ear_b_resp = generate_with_fallback(
             client,
             settings.gemini_flash_model,

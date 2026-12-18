@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Optional
 
 import cv2
 import numpy as np
@@ -14,6 +13,10 @@ from annotator.schema import BBox, ColorPalette, SlideElement, SlideLayout, Slid
 
 _OPT_RE = re.compile(r"^\s*\(?\s*([A-Da-d])\s*[\)\.]")
 _PW_LOGO_RE = re.compile(r"^(pw|physics\s*wallah)$", re.IGNORECASE)
+
+
+class NoWritingAreaError(ValueError):
+    """No safe region can fit readable handwriting."""
 
 
 def _detect_theme(img_bgr: np.ndarray) -> tuple[str, float]:
@@ -104,6 +107,31 @@ def _run_ocr(image_path: Path) -> list[tuple[BBox, str, float]]:
     return items
 
 
+def _remove_notebook_rules(ink: np.ndarray) -> None:
+    """Remove only repeated, evenly spaced thin rules, retaining crossing marks."""
+    for view in (ink, ink.T):
+        height, width = view.shape
+        center = view[:, width // 5 : 4 * width // 5]
+        dense = np.flatnonzero(center.mean(axis=1) > 0.75)
+        if dense.size < 4:
+            continue
+        bands = np.split(dense, np.flatnonzero(np.diff(dense) > 1) + 1)
+        thin = [b for b in bands if len(b) <= max(3, height // 200)]
+        if len(thin) < 4:
+            continue
+        gaps = np.diff([b[0] for b in thin])
+        spacing = np.median(gaps)
+        regular = np.abs(gaps - spacing) <= max(2, spacing * 0.12)
+        if spacing < 10 or regular.sum() < 3:
+            continue
+        repeated = np.r_[regular, False] | np.r_[False, regular]
+        for i in np.flatnonzero(repeated):
+            band = thin[i]
+            first, last = int(band[0]), int(band[-1])
+            if first > 0 and last + 1 < height:
+                view[first : last + 1] &= view[first - 1] | view[last + 1]
+
+
 def _build_occupancy_mask(
     img_bgr: np.ndarray,
     theme: str,
@@ -127,17 +155,26 @@ def _build_occupancy_mask(
         ink = (gray > max(95.0, med_lum + 45.0)) | (sat > 65.0)
         faint_watermark = (gray <= 95.0) & (gray > med_lum + 8.0) & (sat <= 65.0)
 
-    raw_mask = (ink.astype(np.uint8) * 255)
-    # Remove tiny 1-3px graph-paper grid intersections / compression specks before dilation
-    num_cc, labels, stats, _ = cv2.connectedComponentsWithStats(raw_mask, connectivity=8)
-    clean_mask = np.zeros_like(raw_mask)
-    min_cc_area = max(18, int(w * h * 0.00002))
-    for lbl in range(1, num_cc):
-        area = int(stats[lbl, cv2.CC_STAT_AREA])
-        cw = int(stats[lbl, cv2.CC_STAT_WIDTH])
-        ch = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-        if area >= min_cc_area or cw >= 12 or ch >= 12:
-            clean_mask[labels == lbl] = 255
+    # On a blue or green board, saturation alone would mark the entire board as ink.
+    core = img_bgr[h // 5 : 4 * h // 5 : 8, w // 5 : 4 * w // 5 : 8]
+    if core.size and np.median(sat[h // 5 : 4 * h // 5 : 8, w // 5 : 4 * w // 5 : 8]) > 65:
+        background = np.median(core, axis=(0, 1)).astype(np.uint8)
+        ink = np.max(cv2.absdiff(img_bgr, tuple(map(int, background))), axis=2) > 45
+
+    # Preserve solid black edge bars even on dark gray chalkboards.
+    if theme == "dark" and med_lum >= 14:
+        for mask, values in ((ink, gray), (ink.T, gray.T)):
+            black = (values <= 8).mean(axis=0) > 0.94
+            mask[:, np.logical_and.accumulate(black)] = True
+            mask[:, np.logical_and.accumulate(black[::-1])[::-1]] = True
+
+    _remove_notebook_rules(ink)
+    # Look up each pixel's component once, even on high-resolution, noisy slides.
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    keep = ((stats[:, cv2.CC_STAT_AREA] >= max(18, int(w * h * 0.00002)))
+            | (stats[:, cv2.CC_STAT_WIDTH] >= 12) | (stats[:, cv2.CC_STAT_HEIGHT] >= 12))
+    keep[0] = False
+    clean_mask = (keep.astype(np.uint8) * 255)[labels]
 
     # Dilate to pad around real characters/logos/figures
     pad_k = max(9, int(min(w, h) * 0.014) | 1)
@@ -164,7 +201,7 @@ def _max_free_rect(
 
     heights = np.zeros(cols, dtype=np.int32)
     best_area = -1
-    best_coords = (0, 0, cols, rows)
+    best_coords = (0, 0, 0, 0)
 
     for r in range(rows):
         for c in range(cols):
@@ -231,7 +268,10 @@ def analyze_slide_layout(image_path: Path) -> SlideLayout:
         box = BBox(x1=float(x), y1=float(y), x2=float(x + cw), y2=float(y + ch))
         # Identify small top-right corner PW logo; larger shapes are existing diagrams or pillarboxes
         is_pillarbox = ch > h * 0.88 and cw < w * 0.25 and (box.x1 < w * 0.05 or box.x2 > w * 0.95)
-        is_small_corner_logo = box.x2 > w * 0.78 and box.y1 < h * 0.28 and cw < w * 0.22 and ch < h * 0.25
+        is_small_corner_logo = box.x2 > w * 0.78 and box.y1 < h * 0.28 and cw < w * 0.22 and ch < h * 0.30
+        # A thin border around the canvas is not a full-slide illustration.
+        if cw > w * 0.90 and ch > h * 0.90 and area < 0.50 * w * h:
+            continue
         if is_small_corner_logo:
             if not any(e.role == "logo" and e.bbox.intersects(box) for e in elements):
                 elements.append(SlideElement(id=f"logo_{lbl}", role="logo", text="PW Logo", bbox=box))
@@ -241,6 +281,12 @@ def analyze_slide_layout(image_path: Path) -> SlideLayout:
         elif not any(e.bbox.intersects(box) for e in elements):
             elements.append(SlideElement(id=f"fig_{lbl}", role="existing_diagram", text="Existing Figure", bbox=box))
             protected_boxes.append(box.padded(10.0))
+
+    # Use exactly the same protected regions as the stroke collision checker.
+    # The empty interior of a figure or corner logo is not a writable region.
+    for box in protected_boxes:
+        occ_mask[max(0, int(box.y1)):int(np.ceil(box.y2)),
+                 max(0, int(box.x1)):int(np.ceil(box.x2))] = 255
 
     # Downsample occupancy mask to 64x36 grid to compute clean safe zones
     gx, gy = 64, 36
@@ -261,7 +307,9 @@ def analyze_slide_layout(image_path: Path) -> SlideLayout:
 
     # Compute largest overall free rectangle
     full_free = _max_free_rect(grid, 1, 1, gx - 1, gy - 1, cell_w, cell_h)
-    pad = max(14.0, w * 0.015)
+    pad = max(6.0, w * 0.015)
+    if full_free.width < 2 * pad + 80 or full_free.height < 2 * pad + 45:
+        raise NoWritingAreaError("No clear writing area found. Use a slide with blank space below or beside the question.")
 
     # Check if an existing diagram already sits to the right of full_free
     right_existing_diag = next(
@@ -292,7 +340,9 @@ def analyze_slide_layout(image_path: Path) -> SlideLayout:
             else None
         )
         diagram_zone = right_existing_diag
-    elif full_free.width >= w * 0.48 and full_free.height >= h * 0.42:
+    else:
+        # Keep both zones inside the *same* verified free rectangle. Extending a
+        # second search to the canvas edge can jump over a logo or a side bar.
         split_x = full_free.x1 + full_free.width * 0.58
         work_zone = BBox(
             x1=full_free.x1 + pad,
@@ -300,48 +350,22 @@ def analyze_slide_layout(image_path: Path) -> SlideLayout:
             x2=split_x - pad * 0.5,
             y2=full_free.y2 - pad,
         )
-        # Ensure diagram zone clears top-right corner logo safely, staying strictly inside right_free!
-        diag_y1 = full_free.y1 + pad * 0.5
-        for pb in protected_boxes:
-            if pb.x2 > split_x and pb.y1 < h * 0.35 and pb.height < h * 0.5:
-                diag_y1 = max(diag_y1, pb.y2 + pad)
-        diag_gy1 = min(gy - 2, max(1, int(diag_y1 / cell_h)))
-        diag_gx1 = min(gx - 2, max(1, int(split_x / cell_w)))
-        right_free = _max_free_rect(grid, diag_gx1, diag_gy1, gx - 1, gy - 1, cell_w, cell_h)
-        diag_x2 = min(right_free.x2 - pad, w - pad * 1.5)
-        if diag_x2 <= split_x + 120.0:
-            diag_x2 = full_free.x2 - pad
         diagram_zone = BBox(
             x1=split_x + pad * 0.5,
-            y1=diag_y1,
-            x2=diag_x2,
-            y2=min(full_free.y2 - pad, diag_y1 + max(h * 0.44, work_zone.height * 0.58)),
+            y1=work_zone.y1,
+            x2=full_free.x2 - pad,
+            y2=min(work_zone.y2, work_zone.y1 + max(h * 0.44, work_zone.height * 0.58)),
         )
         secondary_work_zone = (
             BBox(
-                x1=split_x + pad * 0.5,
+                x1=diagram_zone.x1,
                 y1=diagram_zone.y2 + pad,
-                x2=diag_x2,
-                y2=full_free.y2 - pad,
+                x2=diagram_zone.x2,
+                y2=work_zone.y2,
             )
-            if (full_free.y2 - diagram_zone.y2) > h * 0.14
+            if work_zone.y2 - diagram_zone.y2 - pad > h * 0.14
             else None
         )
-    else:
-        # Fallback if slide has less horizontal room: still capture full free area cleanly
-        work_zone = BBox(
-            x1=max(pad, full_free.x1 + pad * 0.5),
-            y1=max(pad, full_free.y1 + pad * 0.5),
-            x2=min(w - pad, full_free.x2 - pad * 0.5),
-            y2=min(h - pad, full_free.y2 - pad * 0.5),
-        )
-        diagram_zone = BBox(
-            x1=max(work_zone.x1, w * 0.60),
-            y1=max(work_zone.y1, h * 0.28),
-            x2=min(work_zone.x2, w - pad * 2),
-            y2=min(work_zone.y2, h * 0.80),
-        )
-        secondary_work_zone = None
 
     return SlideLayout(
         width=w,

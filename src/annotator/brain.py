@@ -201,13 +201,12 @@ def solve_slide_independently(
     settings: Settings,
 ) -> BrainSolution:
     """Stage 2.5: Solve the slide question independently from audio, verify via SymPy, and synthesize proactive diagram."""
+    local_solution = _solve_ocr_point_distance(layout)
+    if local_solution is not None:
+        return local_solution
     if not settings.has_generation_provider:
         raise ValueError("Add GEMINI_API_KEY or NVIDIA_API_KEY to the local .env.")
 
-    if not settings.gemini_api_key.strip():
-        local_solution = _solve_ocr_point_distance(layout)
-        if local_solution is not None:
-            return local_solution
 
     client = make_genai_client(settings.gemini_api_key)
     img_part = _image_part(image_path)

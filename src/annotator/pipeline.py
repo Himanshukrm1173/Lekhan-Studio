@@ -29,9 +29,9 @@ from annotator.checkers.sync_checker import verify_and_align_sync
 from annotator.config import Settings
 from annotator.conjugate_plan import plan_conjugate_quadratic, solve_conjugate_quadratic, with_measured_cancellations
 from annotator.ink.solver import resolve_scene_layout
-from annotator.gap_plan import plan_sign_gaps
+from annotator.gap_plan import plan_sign_gaps, solve_sign_gaps
 from annotator.layout import analyze_slide_layout, render_layout_debug
-from annotator.llm import is_retryable_provider_error
+from annotator.llm import IncompleteModelResponse, ProviderUnavailableError, is_retryable_provider_error
 from annotator.planner import generate_annotation_plan
 from annotator.renderer import render_video_mp4
 from annotator.schema import (
@@ -231,7 +231,7 @@ def run_pipeline(
     from annotator.amgm_plan import solve_amgm_bound
     from annotator.captain_plan import solve_captain_selection
     from annotator.mean_plan import solve_reflected_mean
-    supported_solution = (solve_reflected_mean(layout) or solve_amgm_bound(layout, local_img)
+    supported_solution = (solve_sign_gaps(layout) or solve_reflected_mean(layout) or solve_amgm_bound(layout, local_img)
                           or solve_linear_binomial(layout) or solve_captain_selection(layout, local_img)
                           or solve_conjugate_quadratic(layout))
 
@@ -332,7 +332,7 @@ def finish_annotation_export(
                 brain=brain,
                 settings=settings,
             )
-        except (errors.ClientError, errors.ServerError, httpx.TransportError) as exc:
+        except (errors.ClientError, errors.ServerError, httpx.TransportError, ProviderUnavailableError, IncompleteModelResponse) as exc:
             if not is_retryable_provider_error(exc):
                 raise
             plan = preview_from_spoken_steps(windows, transcript)
@@ -379,7 +379,7 @@ def finish_annotation_export(
         })
 
     missing, _, issues = audit_spoken_steps(plan, windows, tolerance)
-    if (missing and run_blind_readback and conjugate_plan is not plan
+    if (missing and run_blind_readback and conjugate_plan is not plan and sign_plan is not plan
             and not plan_check.details.get("provider_unavailable")):
         try:
             proposed = generate_annotation_plan(

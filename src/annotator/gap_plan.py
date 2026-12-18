@@ -1,12 +1,12 @@
 """Strict spoken sign-pattern planner. Abstains outside its evidenced pattern."""
-from math import comb
+from math import comb, factorial
 import re
 import unicodedata
 
-from annotator.schema import AnnotationEvent, AnnotationPlan
+from annotator.schema import AnnotationEvent, AnnotationPlan, BrainSolution, BrainStep
 
 
-def plan_sign_gaps(layout, transcript):
+def _gap_counts(layout):
     slide = "".join(e.text for e in layout.elements if e.role == "question_text")
     slide = re.sub(r"\W+", "", slide.lower())
     question = re.search(r"(\d+)positiveand(\d+)negativenumbers.*no(?:2|two)negativesigns", slide)
@@ -16,7 +16,41 @@ def plan_sign_gaps(layout, transcript):
     g = p + 1
     if not 2 <= n <= min(g, 9) or not 3 <= g <= 9:
         return None
-    words = sorted((w for w in transcript.words if w.source == "sarvam" and w.end > w.start),
+    return p, n
+
+
+def solve_sign_gaps(layout):
+    """Distinguish arrangements of signs from permutations of distinct numbers."""
+    counts = _gap_counts(layout)
+    if counts is None:
+        return None
+    p, n = counts
+    g = p + 1
+    patterns = comb(g, n)
+    distinct = patterns * factorial(p) * factorial(n)
+    return BrainSolution(
+        problem_summary=f"Separate {n} negative signs among {p} positive signs.",
+        subject="math", final_answer_text=f"{patterns} sign patterns, or {distinct:,} if all numbers are distinct",
+        final_answer_latex=rf"\binom{{{g}}}{{{n}}}={patterns}",
+        sign_pitfalls=["The signs-only and distinct-number interpretations have different answers."],
+        steps=[
+            BrainStep(step_number=1, description="Count the available gaps.", latex=f"{p}+1={g}"),
+            BrainStep(step_number=2, description="Choose gaps for the negative signs.",
+                      latex=rf"\binom{{{g}}}{{{n}}}={patterns}"),
+            BrainStep(step_number=3, description="Only for distinct numbers, permute each group.",
+                      latex=rf"{patterns}\times {p}!\times {n}!={distinct}"),
+        ],
+        sympy_verified=True, sympy_details="Exact integer combination and factorial arithmetic.",
+    )
+
+
+def plan_sign_gaps(layout, transcript):
+    counts = _gap_counts(layout)
+    if counts is None:
+        return None
+    p, n = counts
+    g = p + 1
+    words = sorted((w for w in transcript.words if w.source != "interpolated" and w.end > w.start),
                    key=lambda w: w.start)
     tokens = [re.sub(r"[^\w]+", "", unicodedata.normalize("NFKC", w.text).lower()) for w in words]
     result = comb(g, n)
@@ -50,6 +84,8 @@ def plan_sign_gaps(layout, transcript):
     den = r" \times ".join(map(str, divisors))
     product_words = " into ".join(map(str, factors)) + " divided by " + " into ".join(map(str, divisors))
     choose = lambda k: rf"\prescript{{{g}}}{{{k}}}{{C}}"
+    if not factors:
+        return None
     if not all([
         anchor(f"{p} positive signs", r"\quad ".join(["+"] * p), 3),
         anchor(" ".join(map(str, range(1, g+1))), rf"{p}+1={g}\ \mathrm{{gaps}}"),
@@ -59,9 +95,27 @@ def plan_sign_gaps(layout, transcript):
         anchor(f"{g}c{n}", choose(n)),
         anchor("equal to", "=", inline=True),
         anchor(f"{g}c{g-n}", choose(g-n), inline=True),
-        anchor(f"{result} different ways", f"{result} sign patterns", text_only=True),
+
     ]):
         return None
+    # Preserve the stated identity and intermediate multiplication when heard.
+    anchor("ncr this is also equal to nc n minus r", r"{}^nC_r = {}^nC_{n-r}")
+    if len(divisors) == 3:
+        anchor("3 2s are 6", r"3 \times 2 = 6")
+    if not anchor(f"{result} different ways", str(result)):
+        return None
+    # Write the numeric answer at its spoken token, then label its interpretation.
+    last = events.pop()
+    number, label = words[cursor-3], words[cursor-2]
+    events.extend([
+        last.model_copy(update={"end_time": number.end, "anchor_word_end_id": number.id,
+                                "spoken_quote": number.text, "color_role": "success"}),
+        last.model_copy(update={"id": last.id + "_label", "action": "write_text",
+                                "start_time": label.start, "anchor_word_start_id": label.id,
+                                "spoken_quote": " ".join(w.text for w in words[cursor-2:cursor]),
+                                "latex": "", "text": "sign patterns", "expected_readback": "sign patterns",
+                                "placement_hint": "inline_right", "color_role": "success"}),
+    ])
     # The teacher repeats n, C, r as separate words near the end.
     anchor(f"{g} c {n}", choose(n))
     return AnnotationPlan(summary="Narrated sign-pattern count (does not count distinct numbers).",

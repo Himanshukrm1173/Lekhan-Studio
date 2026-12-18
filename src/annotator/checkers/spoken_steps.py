@@ -67,6 +67,11 @@ def _conclusion_tokens(text):
 def _notation(s):
     # Presentation macros are immaterial. Keep signs, order, operators, and fractions.
     s = unicodedata.normalize("NFKC", s.replace("²", "^2").replace("³", "^3")).lower()
+    # The renderer supports left scripts. Recognize common combinations notation
+    # from the independent listener while preserving both indices and their order.
+    s = re.sub(r"\\prescript\{(\d+)\}\{(\d+)\}\{c\}", r"\1c_\2", s)
+    s = re.sub(r"\\binom\{(\d+)\}\{(\d+)\}", r"\1c_\2", s)
+    s = re.sub(r"(?:\{\})?\^\{?(\d+)\}?c_", r"\1c_", s)
     def fraction(match):
         def grouped(part):
             cleaned = part.strip()
