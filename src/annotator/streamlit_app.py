@@ -435,7 +435,10 @@ def main(*, hosted: bool = False):
                 detail = hosted_failure_detail(exc)
                 LOG.error("Run web_%s failed in %s: %s", rid, last_stage, detail)
                 status_box.update(label="Video generation failed", state="error")
-                st.error(f"The video could not be generated during {last_stage}.")
+                if last_stage == "checker1":
+                    st.error("Listening failed before a usable transcript was available. Check the audio track and retry.")
+                else:
+                    st.error(f"The video could not be generated during {last_stage}.")
                 st.caption(f"Run ID: web_{rid} · Diagnostic: {detail}")
             else:
                 status_box.update(label=f"❌ Pipeline Failed: {exc}", state="error")

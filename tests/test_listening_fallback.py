@@ -63,3 +63,10 @@ def test_independently_checked_transcript_is_retained(monkeypatch, tmp_path):
     transcript, result = _run(monkeypatch, tmp_path, iter([_TRANSCRIPT, '{"listening_score":1.0}']), [_WORD])
     assert result.passed and transcript.full_text == "5"
     assert not result.details["rebuilt_from_acoustic"]
+
+
+def test_cloud_read_timeout_recovers_without_repeating_the_prompt(monkeypatch, tmp_path):
+    import httpx
+    result, check = _run(monkeypatch, tmp_path, iter([httpx.ReadTimeout("response timeout")]), [_WORD])
+    assert result.full_text == "five" and not check.passed
+    assert check.details["independent_audio_verified"] is False

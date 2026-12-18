@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from annotator.checkers.coverage import MATH_INTENTS
 from annotator.config import Settings
+from annotator.factors import cancellable_factor
 from annotator.llm import generate_with_fallback, make_genai_client
 from annotator.schema import AnnotationEvent, AnnotationPlan, VerifiedTranscript
 
@@ -225,7 +226,7 @@ def _matches(plan, step, start, end, tolerance, used=()):
             target = previous.get(e.from_event_id or "")
             if (e.action == "strikethrough" and target and target.action in {"write_math", "write_text"}
                     and target.end_time <= e.start_time + tolerance
-                    and _same_struck_term(target.latex or target.text, step.visible)):
+                    and _same_struck_term(cancellable_factor(target.latex, e.target_phrase) or target.latex or target.text, step.visible)):
                 marks.setdefault(target.id, e)
         return list(marks.values())[:step.occurrences] if len(marks) >= step.occurrences else []
     if step.kind == "text":

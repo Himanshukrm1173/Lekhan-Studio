@@ -64,3 +64,13 @@ def test_nvidia_rate_limit_propagates_as_retryable_error(monkeypatch):
     with pytest.raises(llm.ProviderUnavailableError) as caught:
         llm.generate_with_fallback(client, "one", ["prompt"], _CONFIG, ())
     assert llm.is_retryable_provider_error(caught.value)
+
+
+def test_measured_audio_avoids_repeating_a_timed_out_listener(monkeypatch):
+    client = _setup(monkeypatch, [httpx.ReadTimeout("time limit")], nvidia_key="example")
+    backup = Mock()
+    monkeypatch.setattr(llm, "_nvidia_generate", backup)
+    with pytest.raises(httpx.ReadTimeout):
+        llm.generate_with_fallback(client, "one", ["prompt"], _CONFIG, ("two",), prefer_measured=True)
+    client.models.generate_content.assert_called_once()
+    backup.assert_not_called()

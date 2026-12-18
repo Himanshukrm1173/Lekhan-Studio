@@ -9,6 +9,7 @@ from typing import Optional
 
 import numpy as np
 
+from annotator.factors import cancellable_factor
 from annotator.ink.diagrams import _palette_color, _rough_arrow, _rough_circle_arc, _rough_line, rasterize_diagram, render_diagram_spec
 from annotator.ink.glyphs import InkStroke, _catmull_rom_subdivide, text_to_ink_strokes
 from annotator.ink.math_layout import layout_math_expression
@@ -94,6 +95,8 @@ def _shift_ink_strokes(strokes: list[InkStroke], dx: float, dy: float) -> list[I
                 dashed=st.dashed,
                 erase_time=st.erase_time,
                 event_id=st.event_id,
+                fraction_part=st.fraction_part,
+                math_glyph=st.math_glyph,
             )
         )
     return shifted
@@ -448,8 +451,21 @@ def resolve_scene_layout(
                     target_b = event_boxes.get(last_written_event_id)
                 if ev.action == "strikethrough":
                     target = next((item for item in plan.events if item.id == ev.from_event_id), None)
-                    if (target is None or target.action not in {"write_math", "write_text"}
-                            or "=" in (target.latex or target.text)):
+                    if target is None or target.action not in {"write_math", "write_text"}:
+                        target_b = None
+                    elif cancellable_factor(target.latex, ev.target_phrase):
+                        ink = [s for s in page_work_strokes if s.event_id == target.id]
+                        top = [s.bbox() for s in ink if s.fraction_part == "numerator" and s.math_glyph == ev.target_phrase]
+                        bottom = [s.bbox() for s in ink if s.fraction_part == "denominator"]
+                        target_b = None
+                        if top and bottom and target.end_time <= ev.start_time:
+                            paired_boxes = [_union_bbox(top), _union_bbox(bottom)]
+                            for region in paired_boxes:
+                                box = region.padded(1.5)
+                                ev_strokes.extend(_rough_line((box.x1, box.y2), (box.x2, box.y1),
+                                                              palette.accent_ink, base_sw, rng, event_id=ev.id))
+                            event_boxes[ev.id] = _union_bbox(paired_boxes)
+                    elif "=" in (target.latex or target.text) or (ev.target_phrase and r"\frac" in target.latex):
                         target_b = None
                 if target_b:
                     pad_b = target_b.padded(7.0 if ev.action == "box" else 2.0)

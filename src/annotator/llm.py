@@ -154,7 +154,7 @@ def _nvidia_generate(
     raise ProviderUnavailableError(f"NVIDIA did not return valid structured output for {schema.__name__}.") from None
 
 
-def make_genai_client(api_key: str, timeout_ms: int = 35000) -> genai.Client | None:
+def make_genai_client(api_key: str, timeout_ms: int = 35000, *, attempts: int = 2) -> genai.Client | None:
     """Create a Gemini client with bounded HTTP timeout and fast retry count."""
     if not api_key.strip():
         return None
@@ -162,7 +162,7 @@ def make_genai_client(api_key: str, timeout_ms: int = 35000) -> genai.Client | N
         api_key=api_key,
         http_options=types.HttpOptions(
             timeout=timeout_ms,
-            retry_options=types.HttpRetryOptions(attempts=2),
+            retry_options=types.HttpRetryOptions(attempts=attempts),
         ),
     )
 
@@ -174,6 +174,7 @@ def generate_with_fallback(
     config: types.GenerateContentConfig,
     fallback_models: Sequence[str] = DEFAULT_MODEL_CHAIN,
     response_validator: Callable[[str], None] | None = None,
+    *, prefer_measured: bool = False,
 ):
     """Use Gemini first and NVIDIA only after recoverable Gemini failures."""
     candidates: list[str] = []
@@ -187,7 +188,12 @@ def generate_with_fallback(
         if nvidia_key:
             return _nvidia_generate(nvidia_key, contents, config, response_validator)
         raise ValueError("Add GEMINI_API_KEY or NVIDIA_API_KEY to the local .env.")
-    sweeps = 1 if nvidia_key else 2
+    # A measured transcript can survive a listener outage. Avoid multiplying
+    # the HTTP timeout across several models and then a second provider.
+    if prefer_measured:
+        candidates = candidates[:1]
+        nvidia_key = ""
+    sweeps = 1 if nvidia_key or prefer_measured else 2
     for sweep in range(sweeps):
         for model_id in candidates:
             try:

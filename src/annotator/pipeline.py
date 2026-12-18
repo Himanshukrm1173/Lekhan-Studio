@@ -249,7 +249,9 @@ def run_pipeline(
     (run_dir / "brain_solution.json").write_text(brain.model_dump_json(indent=2), encoding="utf-8")
 
     # Stage 1B + AI Checker 1: Dual-Ear Multimodal Listening & Slice Re-Listen
-    notify("checker1", 44.0, "Running Dual-Ear Hinglish Listening & AI Checker 1...")
+    measured_words = sum(w.source in {"sarvam", "mlx_whisper"} and w.end > w.start
+                         for w in acoustic_ear.get("words", []))
+    notify("checker1", 44.0, f"{measured_words} timed words. Checking the audio against the transcript...")
     transcript, listening_check = listen_and_verify(
         master_wav=master_wav,
         image_path=local_img,
@@ -259,6 +261,8 @@ def run_pipeline(
         work_dir=run_dir,
         settings=settings,
     )
+    if listening_check.details.get("independent_audio_verified") is False:
+        notify("checker1", 53.0, "Independent listener unavailable. Continuing with timed speech for review.")
     (run_dir / "verified_transcript.json").write_text(transcript.model_dump_json(indent=2), encoding="utf-8")
     transcript, covered, eligible = transcript_for_planning(transcript)
     coverage_details = {"acoustic_words_covered": covered, "acoustic_words_eligible": eligible}

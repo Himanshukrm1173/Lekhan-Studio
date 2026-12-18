@@ -118,7 +118,7 @@ def listen_and_verify(
         return _listen_with_provider(
             master_wav, image_path, layout, acoustic_ear, duration_sec, work_dir, settings,
         )
-    except (errors.APIError, httpx.HTTPError, ProviderUnavailableError, ValueError) as exc:
+    except (errors.APIError, httpx.HTTPError, ProviderUnavailableError, ValueError, TimeoutError) as exc:
         # Ignore estimated tokens and invalid intervals. Never invent word times or
         # expose raw provider messages in the downloadable transcript or report.
         measured = [
@@ -166,7 +166,9 @@ def _listen_with_provider(
     if not settings.has_generation_provider:
         raise ValueError("Add GEMINI_API_KEY or NVIDIA_API_KEY to the local .env.")
 
-    client = make_genai_client(settings.gemini_api_key, timeout_ms=35000)
+    measured = any(w.source in {"sarvam", "mlx_whisper"} and 0 <= w.start < w.end <= duration_sec + .15
+                   for w in words)
+    client = make_genai_client(settings.gemini_api_key, timeout_ms=35000, attempts=1 if measured else 2)
     compact_mp3 = _make_compact_mp3(master_wav, work_dir)
     audio_part = _upload_or_bytes(client, compact_mp3, "audio/mp3")
     img_part = _image_part(image_path)
@@ -201,33 +203,19 @@ INSTRUCTIONS:
 - For EVERY segment, you MUST set `word_start_id` and `word_end_id` pointing to the matching Ear A token IDs from the numbered list above, and set start/end seconds strictly matching those word boundaries.
 """
 
-    use_audio_in_gemini = True
-    try:
-        ear_b_resp = generate_with_fallback(
-            client,
-            settings.gemini_flash_model,
-            contents=[audio_part, img_part, ear_b_prompt],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=_GeminiTranscriptOut,
-                temperature=0.0,
-            ),
-        )
-    except Exception as exc:
-        if not primary_asr:
-            raise
-        use_audio_in_gemini = False
-        ear_notes.append(f"Audio fallback to Ear A + Slide Vision grounding ({type(exc).__name__}).")
-        ear_b_resp = generate_with_fallback(
-            client,
-            settings.gemini_flash_model,
-            contents=[img_part, ear_b_prompt],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=_GeminiTranscriptOut,
-                temperature=0.0,
-            ),
-        )
+    # When a real timeline exists, one independent listening attempt is enough.
+    # Repeating the full transcript request without audio cannot verify hearing.
+    ear_b_resp = generate_with_fallback(
+        client,
+        settings.gemini_flash_model,
+        contents=[audio_part, img_part, ear_b_prompt],
+        prefer_measured=measured,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_schema=_GeminiTranscriptOut,
+            temperature=0.0,
+        ),
+    )
     parsed = _GeminiTranscriptOut.model_validate_json(ear_b_resp.text)
 
     # Re-snap segment start/end to Ear A word boundaries when valid & enforce micro-clauses (<= 4.5s)
@@ -345,11 +333,12 @@ CANDIDATE SEGMENTS:
 Score listening_score (0.0 to 1.0) strictly: only >= 0.95 if EVERY equation, digit, sign, and Hinglish/English phrase is faithful to the audio.
 List any questionable segment IDs in flagged_segment_ids."""
 
-        audit_contents = [audio_part, img_part, audit_prompt] if use_audio_in_gemini else [img_part, audit_prompt]
+        audit_contents = [audio_part, img_part, audit_prompt]
         audit_resp = generate_with_fallback(
             client,
             settings.gemini_flash_model,
             contents=audit_contents,
+            prefer_measured=measured,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 response_schema=_CheckerAuditOut,
@@ -359,15 +348,13 @@ List any questionable segment IDs in flagged_segment_ids."""
         audit = _CheckerAuditOut.model_validate_json(audit_resp.text)
         score = float(audit.listening_score)
         candidate_covered, candidate_eligible = assess_acoustic_coverage(candidate)
-        accepted = (use_audio_in_gemini and score >= settings.min_checker_score
+        accepted = (score >= settings.min_checker_score
                     and not audit.flagged_segment_ids and not audit.issues
                     and bool(candidate_eligible) and candidate_covered / candidate_eligible >= 0.85)
         if accepted or score > best_score:
             best_score = score
             best_accepted = accepted
             best_issues = list(audit.issues)
-            if not use_audio_in_gemini:
-                best_issues.append("Text/slide fallback is not independent audio evidence.")
             if audit.flagged_segment_ids:
                 best_issues.append(f"Flagged segment IDs: {audit.flagged_segment_ids}")
             best_transcript = candidate.model_copy(
@@ -401,6 +388,7 @@ Do not infer omitted signs or terms from context. If unclear, report it without 
                 client,
                 settings.gemini_pro_model,
                 contents=[clip_part, patch_prompt],
+                prefer_measured=measured,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=_RelistenPatchOut,

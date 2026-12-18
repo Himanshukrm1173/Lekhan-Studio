@@ -273,6 +273,8 @@ def _shift_strokes(strokes: list[InkStroke], dx: float, dy: float) -> list[InkSt
                 is_highlighter=st.is_highlighter,
                 dashed=st.dashed,
                 event_id=st.event_id,
+                fraction_part=st.fraction_part,
+                math_glyph=st.math_glyph,
             )
         )
     return shifted
@@ -300,6 +302,8 @@ def _layout_node(
             seed=rng.randint(1, 100000),
             event_id=event_id,
         )
+        for stroke in st:
+            stroke.math_glyph = node.text
         w = max(end_x, bbox.x2)
         asc = max(font_size * 0.72, -bbox.y1)
         desc = max(font_size * 0.18, bbox.y2)
@@ -363,6 +367,10 @@ def _layout_node(
         sub_sw = max(1.6, stroke_width * 0.88)
         num_box = _layout_node(node.num, sub_fs, color, sub_sw, rng, event_id)
         den_box = _layout_node(node.den, sub_fs, color, sub_sw, rng, event_id)
+        for stroke in num_box.strokes:
+            stroke.fraction_part = "numerator"
+        for stroke in den_box.strokes:
+            stroke.fraction_part = "denominator"
         pad_x = font_size * 0.14
         bar_w = max(num_box.width, den_box.width) + 2 * pad_x
         mid_y = -font_size * 0.30

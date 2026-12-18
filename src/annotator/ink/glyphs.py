@@ -31,6 +31,8 @@ class InkStroke:
     event_id: str = ""
     cum_lengths: list[float] = field(default_factory=list, repr=False)
     total_length: float = 0.0
+    fraction_part: str = ""
+    math_glyph: str = ""
 
     def __post_init__(self) -> None:
         self.recompute_lengths()

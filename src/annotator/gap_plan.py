@@ -3,6 +3,7 @@ from math import comb, factorial
 import re
 import unicodedata
 
+from annotator.factors import cancellable_factor
 from annotator.schema import AnnotationEvent, AnnotationPlan, BrainSolution, BrainStep
 
 
@@ -50,7 +51,7 @@ def plan_sign_gaps(layout, transcript):
         return None
     p, n = counts
     g = p + 1
-    words = sorted((w for w in transcript.words if w.source != "interpolated" and w.end > w.start),
+    words = sorted((w for w in transcript.words if w.source in {"sarvam", "mlx_whisper"} and w.end > w.start),
                    key=lambda w: w.start)
     tokens = [re.sub(r"[^\w]+", "", unicodedata.normalize("NFKC", w.text).lower()) for w in words]
     result = comb(g, n)
@@ -95,13 +96,23 @@ def plan_sign_gaps(layout, transcript):
         anchor(f"{g}c{n}", choose(n)),
         anchor("equal to", "=", inline=True),
         anchor(f"{g}c{g-n}", choose(g-n), inline=True),
-
     ]):
         return None
     # Preserve the stated identity and intermediate multiplication when heard.
     anchor("ncr this is also equal to nc n minus r", r"{}^nC_r = {}^nC_{n-r}")
-    if len(divisors) == 3:
-        anchor("3 2s are 6", r"3 \times 2 = 6")
+    if len(divisors) == 3 and anchor("3 2s are 6", r"3 \times 2 = 6"):
+        # A multiplication alone does not imply cancellation. Require the
+        # spoken removal cue, then mark only the two equivalent factors.
+        fraction = next(e for e in events if e.latex.startswith(r"=\frac"))
+        factor = words[cursor - 1]
+        if (cursor + 1 < len(words) and [w.text.strip(".,।") for w in words[cursor:cursor+2]] == ["चला", "गया"]
+                and cancellable_factor(fraction.latex, "6")):
+            events.append(AnnotationEvent(
+                id="sign_cancel_factor", action="strikethrough", from_event_id=fraction.id,
+                target_phrase="6", start_time=factor.start, end_time=factor.end,
+                anchor_word_start_id=factor.id, anchor_word_end_id=factor.id,
+                spoken_quote=factor.text, expected_readback="Cancel the 6 against the denominator",
+            ))
     if not anchor(f"{result} different ways", str(result)):
         return None
     # Write the numeric answer at its spoken token, then label its interpretation.
