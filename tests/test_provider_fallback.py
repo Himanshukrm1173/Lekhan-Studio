@@ -2,7 +2,11 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpcore
+import httpcore2
+import httpx2
 import httpx
+import requests
 import pytest
 from google.genai import types
 from google.genai.errors import ClientError
@@ -74,3 +78,16 @@ def test_measured_audio_avoids_repeating_a_timed_out_listener(monkeypatch):
         llm.generate_with_fallback(client, "one", ["prompt"], _CONFIG, ("two",), prefer_measured=True)
     client.models.generate_content.assert_called_once()
     backup.assert_not_called()
+
+
+@pytest.mark.parametrize("timeout", [
+    pytest.param(httpcore.ReadTimeout, id="httpcore"),
+    pytest.param(httpcore2.ReadTimeout, id="httpcore2"),
+    pytest.param(httpx2.ReadTimeout, id="httpx2"),
+    pytest.param(requests.exceptions.ReadTimeout, id="requests"),
+])
+def test_sdk_transport_timeout_converted_to_provider_failure(monkeypatch, timeout):
+    client = _setup(monkeypatch, [timeout("raw request text")])
+    with pytest.raises(llm.ProviderUnavailableError) as error:
+        llm.generate_with_fallback(client, "one", ["prompt"], _CONFIG, prefer_measured=True)
+    assert "raw request text" not in str(error.value)

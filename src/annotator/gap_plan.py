@@ -99,7 +99,20 @@ def plan_sign_gaps(layout, transcript):
     ]):
         return None
     # Preserve the stated identity and intermediate multiplication when heard.
-    anchor("ncr this is also equal to nc n minus r", r"{}^nC_r = {}^nC_{n-r}")
+    identity_phrase = "ncr this is also equal to nc n minus r"
+    if anchor(identity_phrase, r"{}^nC_r = {}^nC_{n-r}"):
+        identity = events.pop()
+        first = cursor - len(identity_phrase.split())
+        left, right = words[first], words[first+1]
+        events.extend([
+            identity.model_copy(update={"end_time": left.end, "anchor_word_end_id": left.id,
+                                        "spoken_quote": left.text, "latex": r"{}^nC_r",
+                                        "expected_readback": r"{}^nC_r"}),
+            identity.model_copy(update={"id": identity.id + "_rhs", "start_time": right.start,
+                                        "anchor_word_start_id": right.id, "placement_hint": "inline_right",
+                                        "spoken_quote": " ".join(w.text for w in words[first+1:cursor]),
+                                        "latex": r"= {}^nC_{n-r}", "expected_readback": r"= {}^nC_{n-r}"}),
+        ])
     if len(divisors) == 3 and anchor("3 2s are 6", r"3 \times 2 = 6"):
         # A multiplication alone does not imply cancellation. Require the
         # spoken removal cue, then mark only the two equivalent factors.

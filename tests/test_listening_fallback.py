@@ -70,3 +70,23 @@ def test_cloud_read_timeout_recovers_without_repeating_the_prompt(monkeypatch, t
     result, check = _run(monkeypatch, tmp_path, iter([httpx.ReadTimeout("response timeout")]), [_WORD])
     assert result.full_text == "five" and not check.passed
     assert check.details["independent_audio_verified"] is False
+
+
+def test_gemini_default_httpx2_transport_preserves_speech(monkeypatch, tmp_path):
+    import httpx2
+    from unittest.mock import Mock
+
+    client = SimpleNamespace(models=SimpleNamespace(generate_content=Mock(side_effect=httpx2.ReadTimeout("slow"))))
+    monkeypatch.setattr(listening, "make_genai_client", lambda *a, **kw: client)
+    monkeypatch.setattr(listening, "_make_compact_mp3", lambda path, work: path)
+    media = tmp_path / "input.jpg"
+    media.write_bytes(b"input")
+    box = BBox(x1=0, y1=0, x2=100, y2=100)
+    layout = SlideLayout(width=100, height=100, diagram_zone=box, work_zone=box)
+    transcript, report = listening.listen_and_verify(
+        media, media, layout, {"primary_text": "five", "words": [_WORD]},
+        3.0, tmp_path, Settings(_env_file=None, gemini_api_key="test"),
+    )
+    client.models.generate_content.assert_called_once()
+    assert transcript.words == [_WORD] and not report.passed
+    assert report.details["independent_audio_verified"] is False

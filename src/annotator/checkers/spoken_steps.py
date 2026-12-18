@@ -67,7 +67,9 @@ def _conclusion_tokens(text):
 
 def _notation(s):
     # Presentation macros are immaterial. Keep signs, order, operators, and fractions.
-    s = unicodedata.normalize("NFKC", s.replace("²", "^2").replace("³", "^3")).lower()
+    original = s.replace("²", "^2").replace("³", "^3")
+    # Plain 8C5 and typeset 8C_5 express the same ordered indices.
+    s = re.sub(r"(?<!\w)(\d+)C(\d+)(?!\w)", r"\1C_\2", unicodedata.normalize("NFKC", original)).lower()
     # The renderer supports left scripts. Recognize common combinations notation
     # from the independent listener while preserving both indices and their order.
     s = re.sub(r"\\prescript\{(\d+)\}\{(\d+)\}\{c\}", r"\1c_\2", s)

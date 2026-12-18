@@ -28,6 +28,7 @@ def test_sign_patterns_and_distinct_numbers_are_not_confused():
     assert "56 sign patterns" in solution.final_answer_text
     assert "33,868,800" in solution.final_answer_text
     assert _same_written_math(r"\prescript{8}{5}{C}", "8C_5")
+    assert _same_written_math(r"\prescript{8}{5}{C}", "8C5")
     assert not _same_written_math(r"\prescript{8}{5}{C}", "5C_8")
     assert not plan_sign_gaps(layout, transcript.model_copy(update={"words": []}))
 

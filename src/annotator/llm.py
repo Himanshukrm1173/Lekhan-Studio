@@ -10,6 +10,14 @@ from types import SimpleNamespace
 from typing import Any, Callable, Sequence
 
 import httpx
+from httpcore import TimeoutException as CoreTimeout
+try:
+    from httpx2 import TransportError as SDKTransportError
+    from httpcore2 import TimeoutException as SDKCoreTimeout
+except ImportError:  # Older Gemini SDKs only install httpx.
+    SDKTransportError = httpx.TransportError
+    SDKCoreTimeout = CoreTimeout
+from requests.exceptions import Timeout as RequestsTimeout
 from pydantic import BaseModel, ValidationError
 
 from annotator.config import get_settings
@@ -217,6 +225,11 @@ def generate_with_fallback(
                 LOG.info("Used Gemini model %s for %s", model_id,
                          getattr(config.response_schema, "__name__", "generation"))
                 return response
+            except (SDKTransportError, SDKCoreTimeout, CoreTimeout, RequestsTimeout, TimeoutError) as exc:
+                # Different SDK transports expose different ReadTimeout classes.
+                # Translate them at the provider boundary, without request data.
+                last_exc = ProviderUnavailableError(f"Generation transport failed ({type(exc).__name__}).")
+                continue
             except IncompleteModelResponse as exc:
                 last_exc = exc
                 continue
