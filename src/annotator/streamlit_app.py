@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -20,12 +22,38 @@ os.environ.setdefault("STREAMLIT_CONFIG_DIR", str(_WORKSPACE_ROOT / ".streamlit"
 os.environ.setdefault("STREAMLIT_BROWSER_GATHER_USAGE_STATS", "false")
 
 import streamlit as st
+from PIL import Image, ImageOps
 
 from annotator.config import get_settings
+from annotator.layout import NoWritingAreaError
 from annotator.pipeline import IncompleteLessonError, PipelineResult, run_pipeline
 from annotator.schema import VerificationReport
 
 LOG = logging.getLogger(__name__)
+
+
+def prepare_slide(data: bytes) -> bytes:
+    """Decode the entire slide before preview, preserving correctly oriented JPEGs."""
+    with Image.open(io.BytesIO(data), formats=("JPEG", "PNG", "WEBP")) as source:
+        source.load()
+        if source.format == "JPEG" and source.getexif().get(274, 1) == 1:
+            return data
+        rgba = ImageOps.exif_transpose(source).convert("RGBA")
+        board = Image.new("RGB", rgba.size, "white")
+        board.paste(rgba, mask=rgba.getchannel("A"))
+        output = io.BytesIO()
+        board.save(output, format="JPEG", quality=97)
+        return output.getvalue()
+
+
+def has_audio_samples(path: Path) -> bool:
+    """Check for decodable audio, including the audio track of a MOV upload."""
+    result = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0",
+         "-t", "0.2", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"],
+        capture_output=True, timeout=15,
+    )
+    return result.returncode == 0 and bool(result.stdout)
 
 
 def hosted_failure_detail(exc: Exception) -> str:
@@ -154,8 +182,10 @@ def main(*, hosted: bool = False):
         with col_k2:
             st.markdown(f"**Sarvam:** {sar_badge}", unsafe_allow_html=True)
 
-        if hosted and not (gemini_ok and sarvam_ok):
-            st.info("Video generation is unavailable until the app owner configures Gemini and Sarvam.")
+        if hosted and not (base_settings.has_generation_provider and sarvam_ok):
+            st.info("Video generation is unavailable until the owner configures Sarvam and either Gemini or NVIDIA.")
+        elif not gemini_ok and base_settings.has_generation_provider:
+            st.info("NVIDIA is available for generation.")
         elif not hosted and not gemini_ok:
             custom_gemini = st.text_input("Enter Gemini API Key", type="password")
 
@@ -237,6 +267,7 @@ def main(*, hosted: bool = False):
     # Input Section: Slide + Audio
     col_left, col_right = st.columns(2)
 
+    slide_bytes = None
     with col_left:
         st.markdown("### 1. Question Slide Image")
         uploaded_image = st.file_uploader(
@@ -246,24 +277,32 @@ def main(*, hosted: bool = False):
         )
         if not uploaded_image and st.session_state.get("sample_loaded") and sample_info:
             st.info(f"Loaded sample image from: `{sample_info['image'].name}`")
-            st.image(str(sample_info["image"]), caption="Test Slide Preview", use_container_width=True)
+            st.image(str(sample_info["image"]), caption="Test Slide Preview", width="stretch")
         elif uploaded_image:
-            st.image(uploaded_image, caption="Uploaded Slide Preview", use_container_width=True)
+            try:
+                slide_bytes = prepare_slide(uploaded_image.getvalue())
+            except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+                st.error("Could not read the slide. Upload a complete JPEG, PNG or WebP image.")
+            else:
+                st.image(slide_bytes, caption="Uploaded Slide Preview", width="stretch")
         else:
             st.caption("Upload a slide containing a question, diagram, or formula.")
 
     with col_right:
         st.markdown("### 2. Teacher Audio Narration")
         uploaded_audio = st.file_uploader(
-            "Upload Teacher Narration (MP3, WAV, M4A, MOV)",
-            type=["mp3", "wav", "m4a", "mov", "aac"],
+            "Upload Teacher Narration (MP3, MPEG, WAV, M4A, MOV, AAC)",
+            type=["mp3", "mpeg", "wav", "m4a", "mov", "aac"],
             key="audio_uploader",
         )
         if not uploaded_audio and st.session_state.get("sample_loaded") and sample_info:
             st.info(f"Loaded sample audio from: `{sample_info['audio'].name}`")
             st.audio(str(sample_info["audio"]))
         elif uploaded_audio:
-            st.audio(uploaded_audio)
+            if uploaded_audio.size:
+                st.audio(uploaded_audio, format=uploaded_audio.type or "audio/mpeg")
+            else:
+                st.error("The audio file is empty. Upload a recording with narration.")
         else:
             st.caption("Upload teacher's spoken audio explaining the solution in Hinglish, Hindi, or English.")
 
@@ -281,14 +320,17 @@ def main(*, hosted: bool = False):
         )
 
     # Generate Button
-    run_ready = (uploaded_image and uploaded_audio) or (st.session_state.get("sample_loaded") and sample_info)
+    use_sample = bool(st.session_state.get("sample_loaded") and sample_info)
+    slide_ready = bool(slide_bytes) if uploaded_image is not None else use_sample
+    audio_ready = bool(uploaded_audio.size) if uploaded_audio is not None else use_sample
+    run_ready = slide_ready and audio_ready
     if hosted:
-        run_ready = run_ready and gemini_ok and sarvam_ok
+        run_ready = run_ready and base_settings.has_generation_provider and sarvam_ok
     btn_generate = st.button(
         "🚀 Generate Synchronized Annotation Video",
         type="primary",
         disabled=not run_ready,
-        use_container_width=True,
+        width="stretch",
     )
 
     if btn_generate:
@@ -306,15 +348,22 @@ def main(*, hosted: bool = False):
         input_img_path = stage_dir / "input_slide.jpg"
         input_aud_path = stage_dir / "input_audio.wav"
 
-        if uploaded_image:
-            with open(input_img_path, "wb") as f:
-                f.write(uploaded_image.getvalue())
+        if slide_bytes is not None:
+            input_img_path.write_bytes(slide_bytes)
         elif sample_info:
             shutil.copy2(sample_info["image"], input_img_path)
 
         if uploaded_audio:
-            with open(input_aud_path, "wb") as f:
-                f.write(uploaded_audio.getvalue())
+            input_aud_path.write_bytes(uploaded_audio.getbuffer())
+            try:
+                valid_audio = has_audio_samples(input_aud_path)
+            except (OSError, subprocess.TimeoutExpired):
+                st.error("Could not start the audio check. Verify that FFmpeg is installed and try again.")
+                return
+            if not valid_audio:
+                st.session_state["pipeline_result"] = None
+                st.error("No playable audio track found. Re-export the narration as MP3 or WAV and upload it again.")
+                return
         elif sample_info:
             shutil.copy2(sample_info["audio"], input_aud_path)
 
@@ -331,6 +380,9 @@ def main(*, hosted: bool = False):
             output_height=output_height,
             max_sync_drift_ms=float(max_drift),
         )
+
+        if active_settings.enable_local_mlx_whisper:
+            active_settings = active_settings.model_copy(update={"sarvam_api_key": ""})
 
         # Progress UI
         progress_bar = st.progress(0, text="Initializing Pipeline...")
@@ -367,6 +419,10 @@ def main(*, hosted: bool = False):
                     st.warning("The video is ready, but the shared sample could not be saved.")
             if result.report.passed_all_gates:
                 st.balloons()
+        except NoWritingAreaError as exc:
+            st.session_state["pipeline_result"] = None
+            status_box.update(label="Slide needs more writing space", state="error")
+            st.warning(str(exc))
         except IncompleteLessonError as exc:
             st.session_state["pipeline_result"] = None
             status_box.update(label="Needs review: no written solution", state="error")
@@ -402,7 +458,7 @@ def main(*, hosted: bool = False):
                     data=vf,
                     file_name=f"annotated_solution_{result.run_id}.mp4",
                     mime="video/mp4",
-                    use_container_width=True,
+                    width="stretch",
                 )
             st.download_button(
                 label="Download verification report (.json)",
@@ -535,7 +591,7 @@ def main(*, hosted: bool = False):
                 }
                 for w in result.transcript.words
             ]
-            st.dataframe(words_data, height=300, use_container_width=True)
+            st.dataframe(words_data, height=300, width="stretch")
 
         with tab_plan:
             st.markdown("#### ⏱️ Choreographed Stylus Stroke Timeline")
@@ -550,7 +606,7 @@ def main(*, hosted: bool = False):
                 }
                 for ev in result.plan.events
             ]
-            st.dataframe(plan_data, height=350, use_container_width=True)
+            st.dataframe(plan_data, height=350, width="stretch")
 
         with tab_readback:
             st.markdown("#### 👁️ Blind Stylus Vision Readback (AI Checker 3)")
@@ -571,7 +627,7 @@ def main(*, hosted: bool = False):
                                 snap_path = alt
                                 break
                     if snap_path.exists():
-                        st.image(str(snap_path), caption=f"T = {pct}%", use_container_width=True)
+                        st.image(str(snap_path), caption=f"T = {pct}%", width="stretch")
                     else:
                         st.caption("Snapshot not saved.")
 
@@ -581,8 +637,8 @@ def main(*, hosted: bool = False):
             if debug_img.exists():
                 st.image(
                     str(debug_img),
-                    caption="Safe Zones (Green = Available Writing Area, Red/Yellow = Protected Question/Watermark)",
-                    use_container_width=True,
+                    caption="Writing area in purple, diagram area in orange, detected text in blue and options in green",
+                    width="stretch",
                 )
             col_l1, col_l2 = st.columns(2)
             with col_l1:
