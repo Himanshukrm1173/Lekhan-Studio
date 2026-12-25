@@ -22,7 +22,7 @@ from annotator.checkers.listening_checker import listen_and_verify
 from annotator.checkers.plan_checker import plan_and_verify
 from annotator.checkers.spoken_steps import (
     SpokenChecklist, audit_spoken_steps, build_spoken_checklist, checklist_windows,
-    merge_spoken_repairs, preview_from_spoken_steps,
+    merge_spoken_repairs, preview_from_spoken_steps, with_measured_distance_context,
 )
 from annotator.checkers.readback_checker import verify_stylus_readback
 from annotator.checkers.sync_checker import verify_and_align_sync
@@ -79,7 +79,7 @@ def _plan_point_distance(layout: SlideLayout, transcript: VerifiedTranscript) ->
     solution = _solve_ocr_point_distance(layout)
     if solution is None or len(solution.steps) != 3:
         return None
-    words = sorted((w for w in transcript.words if w.end > w.start), key=lambda w: w.start)
+    words = sorted((w for w in transcript.words if w.source != "interpolated" and w.end > w.start), key=lambda w: w.start)
     tokens = [re.sub(r"^[^\w+-]+|[^\w]+$", "", w.text.lower()) for w in words]
     normalized = {"one": "1", "two": "2", "three": "3", "four": "4",
                   "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9", "zero": "0"}
@@ -105,14 +105,16 @@ def _plan_point_distance(layout: SlideLayout, transcript: VerifiedTranscript) ->
     cues = [
         (["under", "root", "of", "x2", "minus", "x1", "whole", "square",
           "plus", "y2", "minus", "y1", "whole", "square"], solution.key_formulas[0], None),
-        ([step_x[1], "minus", step_x[2]], solution.steps[0].latex, ["x2", "as", step_x[1]]),
-        ([step_y[1], "minus", step_y[2]], solution.steps[1].latex, ["y2", "is", step_y[1]]),
-        (["under", "root", str(x_squared+y_squared)],
-         rf"d = \sqrt{{{step_x[3]}^2+{step_y[3]}^2}} = \sqrt{{{x_squared}+{y_squared}}} = \sqrt{{{x_squared+y_squared}}}",
-         ["under", "root", "of", step_x[3], "square", "plus", step_y[3], "square"]),
-        (["equal", "to", result[1], "units"], solution.final_answer_latex, ["the", "answer", "will", "be"]),
+        ([step_x[1], "minus", step_x[2], "whole", "square"], rf"({step_x[1]} - {step_x[2]})^2", None),
+        ([step_y[1], "minus", step_y[2], "whole", "square"], rf"({step_y[1]} - {step_y[2]})^2", None),
+        (["root", "of", step_x[3], "square", "plus", step_y[3], "square"],
+         rf"d = \sqrt{{{step_x[3]}^2 + {step_y[3]}^2}}", None),
+        (["root", "of", str(x_squared), "plus", str(y_squared)],
+         rf"= \sqrt{{{x_squared} + {y_squared}}}", None),
+        (["root", str(x_squared+y_squared)], rf"= \sqrt{{{x_squared+y_squared}}}", None),
+        (["d", "is", "equal", "to", result[1]], solution.final_answer_latex, None),
     ]
-    z_term = ["z2", "minus", "z1", "whole", "square"]
+    z_term = ["plus", "z2", "minus", "z1", "whole", "square"]
     first_formula = find(cues[0][0], 0)
     if first_formula is not None:
         after_formula = first_formula + len(cues[0][0])
@@ -121,9 +123,19 @@ def _plan_point_distance(layout: SlideLayout, transcript: VerifiedTranscript) ->
         if z_index is not None and x_index is not None and z_index < x_index:
             cues.insert(1, (
                 z_term,
-                r"\mathrm{3D:}\ d = \sqrt{(x_2-x_1)^2+(y_2-y_1)^2+(z_2-z_1)^2}",
-                ["if", "there", "is", "z", "coordinate"],
+                r"+ (z_2 - z_1)^2",
+                None,
             ))
+    # Coordinate assignments are separate spoken facts, not interchangeable
+    # with the following squared substitutions.
+    for coordinate, value, connector in (("x2", step_x[1], "as"), ("y2", step_y[1], "is")):
+        substitution = [value, "minus", step_x[2] if coordinate == "x2" else step_y[2], "whole", "square"]
+        assignment = [coordinate, connector, value]
+        pos = find(assignment, 0)
+        sub_pos = find(substitution, pos + len(assignment)) if pos is not None else None
+        if pos is not None and sub_pos is not None and pos < sub_pos:
+            index=next(i for i,(phrase,_,_) in enumerate(cues) if phrase==substitution)
+            cues.insert(index,(assignment, rf"{coordinate[0]}_2 = {value}", None))
     cursor = 0
     for n, (phrase, latex, lead) in enumerate(cues, 1):
         i = find(phrase, cursor)
@@ -136,11 +148,31 @@ def _plan_point_distance(layout: SlideLayout, transcript: VerifiedTranscript) ->
         start, end = words[i].start, words[j].end
         if end > transcript.duration_sec or end - start < 0.25:
             return None
+        # Keep the spoken 3D aside distinct from the 2D calculation. The
+        # label is anchored to the teacher's own introduction, and the
+        # term is written only when it is spoken.
+        is_z_aside = phrase == z_term
+        if is_z_aside:
+            label_start = find(["if", "there", "is", "z", "coordinate"], cursor)
+            if label_start is None or label_start + 4 >= i:
+                return None
+            label_end = i - 1
+            events.append(AnnotationEvent(
+                id="distance_3d_aside_label", action="write_text",
+                text="3D: add inside root", start_time=words[label_start].start,
+                end_time=words[label_end].end,
+                anchor_word_start_id=words[label_start].id,
+                anchor_word_end_id=words[label_end].id,
+                spoken_quote=" ".join(w.text for w in words[label_start:label_end+1]),
+                color_role="muted",
+            ))
         events.append(AnnotationEvent(
             id=f"distance_work_{n}", action="write_math", latex=latex,
             start_time=start, end_time=end, anchor_word_start_id=words[i].id,
             anchor_word_end_id=words[j].id, spoken_quote=" ".join(w.text for w in words[i:j+1]),
-            color_role="success" if n == len(cues) else ("formula" if n == 1 else "muted" if latex.startswith(r"\mathrm{3D:}") else "primary"), expected_readback=latex,
+            color_role="success" if n == len(cues) else ("formula" if n == 1 else "muted" if is_z_aside else "primary"),
+            placement_hint="inline_right" if is_z_aside else "next_row",
+            expected_readback=latex,
         ))
         cursor = j + 1
     option = solution.correct_option
@@ -150,6 +182,13 @@ def _plan_point_distance(layout: SlideLayout, transcript: VerifiedTranscript) ->
         if i is not None and option_element:
             end = words[i+2].end
             if end <= transcript.duration_sec:
+                events.append(AnnotationEvent(
+                    id="distance_option_conclusion", action="write_text",
+                    text=f"Option {option}", start_time=words[i].start, end_time=end,
+                    anchor_word_start_id=words[i].id, anchor_word_end_id=words[i+2].id,
+                    spoken_quote=" ".join(w.text for w in words[i:i+3]),
+                    color_role="success", expected_readback=f"Option {option}",
+                ))
                 events.append(AnnotationEvent(
                     id="distance_correct_option", action="checkmark",
                     start_time=words[i].start, end_time=end, anchor_word_start_id=words[i].id,
@@ -311,6 +350,9 @@ def finish_annotation_export(
     conjugate_plan = plan_conjugate_quadratic(layout, transcript)
     if conjugate_plan is not None:
         checklist = with_measured_cancellations(checklist, layout, transcript)
+    distance_plan = _plan_point_distance(layout, transcript)
+    if distance_plan is not None:
+        checklist = with_measured_distance_context(checklist, transcript)
     windows, checklist_issues = checklist_windows(checklist, transcript)
     if brain.subject == "math" and not windows:
         checklist_issues.append("No independently verified math steps available for this lesson.")
@@ -320,7 +362,7 @@ def finish_annotation_export(
     amgm_plan = plan_amgm_bound(layout, transcript) if sign_plan is None else None
     captain_plan = plan_captain_selection(layout, transcript, local_img)
     plan = (
-        sign_plan or _plan_point_distance(layout, transcript) or plan_linear_cancellation(layout, transcript)
+        sign_plan or distance_plan or plan_linear_cancellation(layout, transcript)
         or amgm_plan or plan_reflected_mean(layout, transcript) or captain_plan or conjugate_plan
     )
     used_deterministic_plan = plan is not None

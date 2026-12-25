@@ -171,6 +171,75 @@ def preview_from_spoken_steps(windows, transcript: VerifiedTranscript) -> Annota
     return AnnotationPlan(total_duration=transcript.duration_sec, events=events)
 
 
+
+def with_measured_distance_context(checklist: SpokenChecklist, transcript: VerifiedTranscript) -> SpokenChecklist:
+    """Recover explicitly spoken coordinate values and option conclusions for a
+    supported point-distance lesson. Keep incomplete lead-ins with their next
+    independently identified operation, rather than inventing a separate equation.
+    """
+    words = _measured(transcript)
+    if not words:
+        return checklist
+    raw = [_quote(w.text) for w in words]
+    tokens = [parts[0] if len(parts) == 1 else "" for parts in raw]
+    names = {"zero":"0", "one":"1", "two":"2", "three":"3", "four":"4",
+             "five":"5", "six":"6", "seven":"7", "eight":"8", "nine":"9"}
+    tokens = [names.get(v,v) for v in tokens]
+    out = list(checklist.steps)
+    by_id = {w.id:i for i,w in enumerate(words)}
+
+    def add(label, a, b, visible, kind):
+        # Preserve any existing independently extracted equivalent step.
+        for step in out:
+            x,y = by_id.get(step.first_word_id),by_id.get(step.last_word_id)
+            if x is not None and y is not None and x <= b and y >= a and step.kind == kind:
+                same = _same_written_math(step.visible,visible) if kind == "math" else _conclusion_tokens(step.visible)==_conclusion_tokens(visible)
+                if same:
+                    return
+        out.append(SpokenStep(label=label,first_word_id=words[a].id,last_word_id=words[b].id,
+                              quote=" ".join(w.text for w in words[a:b+1]),kind=kind,visible=visible))
+
+    for i in range(len(tokens)-2):
+        x,y,z = tokens[i:i+3]
+        if x in {"x2","y2"} and y in {"as","is"} and z.isdigit():
+            if any(seg.intent=="substitute_values" and seg.start <= words[i].start < seg.end for seg in transcript.segments):
+                add(f"spoken {x} value",i,i+2,rf"{x[0]}_2 = {z}","math")
+        if x=="option" and y=="number" and z in {"a","b","c","d"}:
+            if any(seg.intent=="conclude_answer" and seg.start<=words[i].start<seg.end for seg in transcript.segments):
+                add("spoken answer option",i,i+2,f"Option {z.upper()}","text")
+
+    # Exact incomplete lead-ins for the supported English distance narration.
+    # No complete numeric result, sign, or operation is removed from the audit;
+    # their measured words become part of the following step's exact quote.
+    prefixes = {
+        ("we","know","that","distance","between","two","points","is","given","as"),
+        ("so","doing","this","calculation","we"),
+        ("so","d","comes","out","to","be","under"),
+        ("so","the","answer","will","be"),
+    }
+    for seg in transcript.segments:
+        if _quote(seg.text) not in prefixes:
+            continue
+        first = next((i for i,w in enumerate(words) if w.start >= seg.start-.03 and w.start < seg.end),None)
+        if first is None:
+            continue
+        candidates=[]
+        for idx,step in enumerate(out):
+            a,b=by_id.get(step.first_word_id),by_id.get(step.last_word_id)
+            if a is None or b is None or step.kind!="math" or a<=first:
+                continue
+            if 0 <= words[a].start-seg.end <= 1.1 and words[b].end-words[first].start <= 15 and b-first<38:
+                # Do not swallow intervening complete math from another step.
+                if not any(first <= by_id.get(other.first_word_id,-1) < a for other in out):
+                    candidates.append((a,b,idx))
+        if not candidates:
+            continue
+        a,b,idx=min(candidates)
+        out[idx]=out[idx].model_copy(update={"first_word_id":words[first].id,
+                                            "quote":" ".join(w.text for w in words[first:b+1])})
+    return checklist.model_copy(update={"steps":sorted(out,key=lambda step:by_id.get(step.first_word_id,10**9))})
+
+
 def checklist_windows(checklist, transcript):
     """Validate quotes and refuse checklists that leave recognized math clauses unmapped."""
     words = _measured(transcript)
